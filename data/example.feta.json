@@ -1,0 +1,103 @@
+{
+  "$comment": [
+    "hfa-feta analysis file, format version 1 (Fault and Event Tree Analysis, cause-consequence diagram).",
+    "`top` is the top event: {id, label, gate, inputs}. `consequences` is a list of {id, label, gate, inputs}; the top event is always an input of every consequence (mirrored logic).",
+    "An input is one of: {ref: <event id>} for a basic, undeveloped or house event in `events`; {id, label, gate, inputs} for an intermediate event with its gate; {transfer: <id of an intermediate event>} to reuse that event's logic.",
+    "gate is \"and\" or \"or\". K-out-of-N gates are not used.",
+    "`events` maps an event id to {kind, label, p?, state?, barrier?}. kind is \"basic\", \"undeveloped\" or \"house\". A house event has state true (occurs) or false.",
+    "The same event id may be referenced several times (a repeated event); it is one event, and calculations treat it as such.",
+    "p is an optional probability between 0 and 1. Without p on every basic and undeveloped event the analysis is qualitative.",
+    "barrier links an event to a barrier in the shared library: {ref, status}; status is \"implemented\", \"partly\", \"not-implemented\" or \"unknown\". Phrase such events as \"Barrier X fails\".",
+    "Ids: TE for the top event, G<n> for intermediate events, C<n> for consequences, E<n> for events. Every id is unique.",
+    "Every label is at most 200 characters."
+  ],
+  "format": "hfa-feta",
+  "version": 1,
+  "title": "Example",
+  "top": {
+    "id": "TE",
+    "label": "Top event",
+    "gate": "or",
+    "inputs": [
+      {
+        "id": "G1",
+        "label": "Cause path A",
+        "gate": "and",
+        "inputs": [
+          {
+            "ref": "E1"
+          },
+          {
+            "ref": "E2"
+          },
+          {
+            "ref": "E3"
+          }
+        ]
+      },
+      {
+        "ref": "E4"
+      }
+    ]
+  },
+  "consequences": [
+    {
+      "id": "C1",
+      "label": "Consequence 1",
+      "gate": "and",
+      "inputs": [
+        {
+          "ref": "E5"
+        }
+      ]
+    },
+    {
+      "id": "C2",
+      "label": "Consequence 2",
+      "gate": "and",
+      "inputs": [
+        {
+          "ref": "E5"
+        },
+        {
+          "ref": "E2"
+        }
+      ]
+    }
+  ],
+  "events": {
+    "E1": {
+      "kind": "basic",
+      "label": "Initiating failure",
+      "p": 0.01
+    },
+    "E2": {
+      "kind": "basic",
+      "label": "Barrier X fails",
+      "p": 0.1,
+      "barrier": {
+        "ref": "B1",
+        "status": "partly"
+      }
+    },
+    "E3": {
+      "kind": "house",
+      "label": "Condition present",
+      "state": true
+    },
+    "E4": {
+      "kind": "undeveloped",
+      "label": "Other cause",
+      "p": 0.001
+    },
+    "E5": {
+      "kind": "basic",
+      "label": "Barrier Y fails",
+      "p": 0.05,
+      "barrier": {
+        "ref": "B2",
+        "status": "implemented"
+      }
+    }
+  }
+}

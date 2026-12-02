@@ -1,0 +1,873 @@
+/* hfa-feta: Fault and Event Tree Analysis (cause-consequence diagrams).
+   Requirements: docs/kravunderlag.md. Design principles: hfa-ds/docs/design-principles.md.
+
+   The model is a net, not a chain: a top event with a gate and its inputs (the cause side), and consequences that each
+   combine the top event with further inputs through the same gates (the consequence side, mirrored logic). Basic,
+   undeveloped and house events live in `events` and are referenced from the trees by id, so a repeated event is the
+   same event everywhere and is never counted as independent. The orientation is a view setting, not part of the file. */
+(function () {
+  "use strict";
+
+  const FORMAT = "hfa-feta";
+  const VERSION = 1;
+  const MAX_LABEL = 200;
+  const HISTORY_STEPS = 100;
+  const MAX_REPEATED_EXACT = 16; // exact probability enumerates 2^n states of the repeated events
+  const MAX_CUT_SETS = 5000;
+  const KINDS = ["basic", "undeveloped", "house"];
+  const GATES = ["and", "or"];
+  const STATUSES = ["implemented", "partly", "not-implemented", "unknown"];
+  const STATUS_TEXT = { implemented: "implemented", partly: "partly implemented", "not-implemented": "not implemented", unknown: "unknown" };
+  const STATUS_LETTER = { implemented: "I", partly: "P", "not-implemented": "N", unknown: "?" };
+  const STORE = { analysis: "hfa-feta:analysis", theme: "hfa-feta:theme", orientation: "hfa-feta:orientation" };
+
+  /** Design principle 4.15: the file describes its own format. Save writes it first in every file. */
+  const formatNote = [
+    "hfa-feta analysis file, format version 1 (Fault and Event Tree Analysis, cause-consequence diagram).",
+    "`top` is the top event: {id, label, gate, inputs}. `consequences` is a list of {id, label, gate, inputs}; the top event is always an input of every consequence (mirrored logic).",
+    "An input is one of: {ref: <event id>} for a basic, undeveloped or house event in `events`; {id, label, gate, inputs} for an intermediate event with its gate; {transfer: <id of an intermediate event>} to reuse that event's logic.",
+    "gate is \"and\" or \"or\". K-out-of-N gates are not used.",
+    "`events` maps an event id to {kind, label, p?, state?, barrier?}. kind is \"basic\", \"undeveloped\" or \"house\". A house event has state true (occurs) or false.",
+    "The same event id may be referenced several times (a repeated event); it is one event, and calculations treat it as such.",
+    "p is an optional probability between 0 and 1. Without p on every basic and undeveloped event the analysis is qualitative.",
+    "barrier links an event to a barrier in the shared library: {ref, status}; status is \"implemented\", \"partly\", \"not-implemented\" or \"unknown\". Phrase such events as \"Barrier X fails\".",
+    "Ids: TE for the top event, G<n> for intermediate events, C<n> for consequences, E<n> for events. Every id is unique.",
+    "Every label is at most " + MAX_LABEL + " characters.",
+  ];
+
+  // ---------------------------------------------------------------- model
+
+  function example() {
+    return {
+      format: FORMAT, version: VERSION, title: "Example",
+      top: {
+        id: "TE", label: "Top event", gate: "or",
+        inputs: [
+          { id: "G1", label: "Cause path A", gate: "and", inputs: [{ ref: "E1" }, { ref: "E2" }, { ref: "E3" }] },
+          { ref: "E4" },
+        ],
+      },
+      consequences: [
+        { id: "C1", label: "Consequence 1", gate: "and", inputs: [{ ref: "E5" }] },
+        { id: "C2", label: "Consequence 2", gate: "and", inputs: [{ ref: "E5" }, { ref: "E2" }] },
+      ],
+      events: {
+        E1: { kind: "basic", label: "Initiating failure", p: 0.01 },
+        E2: { kind: "basic", label: "Barrier X fails", p: 0.1, barrier: { ref: "B1", status: "partly" } },
+        E3: { kind: "house", label: "Condition present", state: true },
+        E4: { kind: "undeveloped", label: "Other cause", p: 0.001 },
+        E5: { kind: "basic", label: "Barrier Y fails", p: 0.05, barrier: { ref: "B2", status: "implemented" } },
+      },
+    };
+  }
+
+  const isGateNode = (n) => n && Array.isArray(n.inputs);
+  const isRef = (n) => n && typeof n.ref === "string";
+  const isTransfer = (n) => n && typeof n.transfer === "string";
+
+  /** Every node with its key; keys are "t", "t.0.1" (cause side) and "c0", "c0.1" (consequence side). */
+  function allNodes(m) {
+    const out = [];
+    const visit = (node, key, parent, index, side) => {
+      out.push({ node, key, parent, index, side });
+      if (isGateNode(node)) node.inputs.forEach((ch, i) => visit(ch, key + "." + i, node, i, side));
+    };
+    visit(m.top, "t", null, -1, "cause");
+    m.consequences.forEach((c, i) => visit(c, "c" + i, null, i, "consequence"));
+    return out;
+  }
+  const findKey = (m, key) => allNodes(m).find((e) => e.key === key) || null;
+  const intermediates = (m) => allNodes(m).filter((e) => isGateNode(e.node) && e.key !== "t" && !/^c\d+$/.test(e.key)).map((e) => e.node);
+
+  function occurrences(m) {
+    const count = {};
+    for (const e of allNodes(m)) if (isRef(e.node)) count[e.node.ref] = (count[e.node.ref] || 0) + 1;
+    return count;
+  }
+
+  function allIds(m) {
+    const ids = new Set(Object.keys(m.events));
+    for (const e of allNodes(m)) if (e.node.id) ids.add(e.node.id);
+    return ids;
+  }
+  function nextId(m, prefix) {
+    let n = 0;
+    for (const id of allIds(m)) { const r = new RegExp("^" + prefix + "(\\d+)$").exec(id); if (r) n = Math.max(n, +r[1]); }
+    return prefix + (n + 1);
+  }
+
+  function nodeLabel(m, node) {
+    if (isRef(node)) return m.events[node.ref]?.label ?? "";
+    if (isTransfer(node)) return intermediates(m).find((g) => g.id === node.transfer)?.label ?? node.transfer;
+    return node.label;
+  }
+
+  /** Remove events no longer referenced and transfers whose target is gone. */
+  function tidy(m) {
+    const gateIds = new Set(intermediates(m).map((g) => g.id));
+    const prune = (n) => { if (isGateNode(n)) { n.inputs = n.inputs.filter((ch) => !isTransfer(ch) || gateIds.has(ch.transfer)); n.inputs.forEach(prune); } };
+    prune(m.top); m.consequences.forEach(prune);
+    const used = occurrences(m);
+    for (const id of Object.keys(m.events)) if (!used[id]) delete m.events[id];
+  }
+
+  // ---------------------------------------------------------------- file
+
+  function validate(obj) {
+    const errors = [], warnings = [];
+    if (!obj || typeof obj !== "object") return { errors: ["The file is not a JSON object."], warnings };
+    if (obj.format !== FORMAT) errors.push(`format must be "${FORMAT}".`);
+    if (typeof obj.version === "number" && obj.version > VERSION) errors.push(`The file has format version ${obj.version}; this tool reads version ${VERSION}.`);
+    if (!isGateNode(obj.top)) errors.push("top must be an event with a gate and inputs.");
+    if (!Array.isArray(obj.consequences)) errors.push("consequences must be a list.");
+    if (!obj.events || typeof obj.events !== "object" || Array.isArray(obj.events)) errors.push("events must be an object.");
+    if (errors.length) return { errors, warnings };
+    const ids = new Set();
+    const gateIds = new Set();
+    const transfers = [];
+    const long = (where, s) => { if (typeof s === "string" && s.length > MAX_LABEL) warnings.push(`${where}: the label is ${s.length} characters; the limit is ${MAX_LABEL}.`); };
+    const visit = (n, where) => {
+      if (isRef(n)) { if (!obj.events[n.ref]) errors.push(`${where}: the event ${n.ref} is not in events.`); return; }
+      if (isTransfer(n)) { transfers.push([n.transfer, where]); return; }
+      if (!isGateNode(n)) { errors.push(`${where}: an input must have ref, transfer or a gate with inputs.`); return; }
+      if (typeof n.id !== "string" || !n.id) errors.push(`${where}: an event with a gate needs an id.`);
+      else if (ids.has(n.id)) errors.push(`The id ${n.id} is used more than once.`); else ids.add(n.id);
+      if (!GATES.includes(n.gate)) errors.push(`${n.id || where}: gate must be "and" or "or".`);
+      if (typeof n.label !== "string") errors.push(`${n.id || where}: label must be text.`);
+      long(n.id || where, n.label);
+      n.inputs.forEach((ch, i) => visit(ch, `${n.id || where}, input ${i + 1}`));
+    };
+    visit(obj.top, "top");
+    obj.consequences.forEach((c, i) => visit(c, `consequence ${i + 1}`));
+    const topLevel = new Set([obj.top.id, ...obj.consequences.map((c) => c.id)]);
+    for (const id of ids) if (!topLevel.has(id)) gateIds.add(id);
+    for (const [t, where] of transfers) if (!gateIds.has(t)) errors.push(`${where}: the transfer points to ${t}, which is not an intermediate event.`);
+    for (const [id, ev] of Object.entries(obj.events)) {
+      if (ids.has(id)) errors.push(`The id ${id} is used more than once.`);
+      if (!ev || !KINDS.includes(ev.kind)) { errors.push(`${id}: kind must be basic, undeveloped or house.`); continue; }
+      if (typeof ev.label !== "string") errors.push(`${id}: label must be text.`);
+      long(id, ev.label);
+      if (ev.p !== undefined && ev.p !== null && !(typeof ev.p === "number" && ev.p >= 0 && ev.p <= 1)) errors.push(`${id}: p must be a number between 0 and 1.`);
+      if (ev.kind === "house" && typeof ev.state !== "boolean") errors.push(`${id}: a house event needs state true or false.`);
+      if (ev.barrier !== undefined) {
+        if (!ev.barrier || typeof ev.barrier.ref !== "string" || !ev.barrier.ref) errors.push(`${id}: barrier needs a ref.`);
+        else if (!STATUSES.includes(ev.barrier.status)) errors.push(`${id}: barrier status must be one of ${STATUSES.join(", ")}.`);
+      }
+    }
+    if (!errors.length) { try { expressions(obj); } catch (e) { errors.push(e.message); } }
+    return { errors, warnings };
+  }
+
+  /** The analysis as saved: the format note first, then the model. */
+  function fileObject(m) {
+    const { $comment, ...rest } = m; // eslint-disable-line no-unused-vars
+    return { $comment: formatNote.slice(), ...rest, format: FORMAT, version: VERSION };
+  }
+  const serialize = (m) => JSON.stringify(fileObject(m), null, 2);
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  function normalise(obj) {
+    const m = clone(obj);
+    delete m.$comment;
+    m.format = FORMAT; m.version = VERSION;
+    if (typeof m.title !== "string") m.title = "";
+    return m;
+  }
+
+  // ---------------------------------------------------------------- logic and numbers
+
+  /** Boolean expressions: {op:"and"|"or", args}, {v:id} or {c:true|false}. Throws on a transfer cycle. */
+  function expressions(m) {
+    const gates = {};
+    const collect = (n) => { if (isGateNode(n)) { if (n.id) gates[n.id] = n; n.inputs.forEach(collect); } };
+    collect(m.top); m.consequences.forEach(collect);
+    const expr = (n, stack) => {
+      if (isRef(n)) {
+        const ev = m.events[n.ref];
+        return ev.kind === "house" ? { c: !!ev.state } : { v: n.ref };
+      }
+      if (isTransfer(n)) {
+        if (stack.includes(n.transfer)) throw new Error(`The transfer to ${n.transfer} makes a loop.`);
+        return expr(gates[n.transfer], stack);
+      }
+      const s = stack.concat(n.id);
+      return simplify({ op: n.gate, args: n.inputs.map((ch) => expr(ch, s)) });
+    };
+    const top = expr(m.top, []);
+    return { top, consequences: m.consequences.map((c) => simplify({ op: c.gate, args: [top, ...c.inputs.map((ch) => expr(ch, [c.id]))] })) };
+  }
+
+  function simplify(e) {
+    if (!e.op) return e;
+    const unit = e.op === "and"; // and: true is neutral, false absorbs; or: the opposite
+    const args = [];
+    for (const a of e.args.map(simplify)) {
+      if ("c" in a) { if (a.c !== unit) return { c: !unit }; continue; }
+      if (a.op === e.op) args.push(...a.args); else args.push(a);
+    }
+    if (!e.args.length) return { c: false, empty: true }; // a gate without inputs is not developed yet
+    if (!args.length) return { c: unit };
+    return args.length === 1 ? args[0] : { op: e.op, args };
+  }
+
+  function countVars(e, out = {}) {
+    if (e.v) out[e.v] = (out[e.v] || 0) + 1;
+    else if (e.op) e.args.forEach((a) => countVars(a, out));
+    return out;
+  }
+
+  /** Exact probability; repeated events are conditioned on (Shannon expansion) so they are not counted twice. */
+  function probability(e, events) {
+    const vars = countVars(e);
+    const missing = Object.keys(vars).filter((v) => typeof events[v].p !== "number");
+    if (missing.length) return { value: null, missing };
+    const repeated = Object.keys(vars).filter((v) => vars[v] > 1);
+    if (repeated.length > MAX_REPEATED_EXACT) return { value: null, tooMany: repeated.length };
+    const indep = (x, fixed) => {
+      if ("c" in x) return x.c ? 1 : 0;
+      if (x.v) return x.v in fixed ? fixed[x.v] : events[x.v].p;
+      const ps = x.args.map((a) => indep(a, fixed));
+      return x.op === "and" ? ps.reduce((a, b) => a * b, 1) : 1 - ps.reduce((a, b) => a * (1 - b), 1);
+    };
+    let total = 0;
+    for (let mask = 0; mask < 1 << repeated.length; mask++) {
+      const fixed = {}; let w = 1;
+      repeated.forEach((v, i) => { const on = !!(mask & (1 << i)); fixed[v] = on ? 1 : 0; w *= on ? events[v].p : 1 - events[v].p; });
+      if (w) total += w * indep(e, fixed);
+    }
+    return { value: total, missing: [] };
+  }
+
+  /** Minimal cut sets (sorted ids per set), or null if there are too many. */
+  function cutSets(e) {
+    const rec = (x) => {
+      if ("c" in x) return x.c ? [[]] : [];
+      if (x.v) return [[x.v]];
+      const parts = x.args.map(rec);
+      if (parts.some((p) => p === null)) return null;
+      let sets;
+      if (x.op === "or") sets = parts.flat();
+      else {
+        sets = [[]];
+        for (const p of parts) {
+          const next = [];
+          for (const a of sets) for (const b of p) { next.push([...new Set([...a, ...b])]); if (next.length > MAX_CUT_SETS) return null; }
+          sets = minimise(next);
+        }
+      }
+      return minimise(sets);
+    };
+    return rec(e);
+  }
+  function minimise(sets) {
+    const sorted = sets.map((s) => s.slice().sort()).sort((a, b) => a.length - b.length || a.join().localeCompare(b.join()));
+    const out = [];
+    for (const s of sorted) if (!out.some((o) => o.every((v) => s.includes(v)))) out.push(s);
+    return out;
+  }
+
+  // ---------------------------------------------------------------- layout
+
+  const NODE_W = 168, NODE_H = 72, GATE = 30, GAP = 10, MARGIN = 48;
+  const DIMS = {
+    vertical: { L: 160, slot: NODE_W + 24, ext: NODE_H / 2, rot: 0 },
+    horizontal: { L: 280, slot: NODE_H + 32, ext: NODE_W / 2, rot: 90 },
+  };
+
+  function layout(m, orientation) {
+    const d = DIMS[orientation];
+    const width = (n) => (isGateNode(n) && n.inputs.length ? n.inputs.reduce((s, ch) => s + width(ch), 0) : 1);
+    const height = (n) => (isGateNode(n) && n.inputs.length ? 1 + Math.max(...n.inputs.map(height)) : 1);
+    const nodes = [], wires = [], gates = [], symbols = [];
+    const pt = (b, along) => (orientation === "vertical" ? [b * d.slot, along] : [-along, b * d.slot]);
+    const place = (n, key, side, depth, left, along) => {
+      const w = width(n);
+      const b = left + w / 2;
+      nodes.push({ key, node: n, side, b, along, depth });
+      if (isGateNode(n) && n.inputs.length) {
+        let l = left;
+        n.inputs.forEach((ch, i) => { place(ch, key + "." + i, side, depth + 1, l, along + d.L); l += width(ch); });
+      }
+      return b;
+    };
+    // Cause side: the top event and its tree, centred on breadth 0.
+    place(m.top, "t", "cause", 0, -width(m.top) / 2, 0);
+    // Consequence side: every consequence at the outermost level, its inputs inward, and a wire from the top event.
+    // The outermost level leaves room for the deepest input tree and keeps every input at least one level from the top.
+    const H = 1 + Math.max(1, ...m.consequences.flatMap((c) => c.inputs.map(height)));
+    const cw = (c) => 0.5 + c.inputs.reduce((s, ch) => s + width(ch), 0);
+    const total = m.consequences.reduce((s, c) => s + cw(c), 0);
+    let left = -total / 2;
+    const wireBs = [];
+    m.consequences.forEach((c, i) => {
+      const along = -H * d.L;
+      const b = left + cw(c) / 2;
+      nodes.push({ key: "c" + i, node: c, side: "consequence", b, along, depth: H });
+      wireBs.push({ b: left + 0.25, parent: "c" + i });
+      let l = left + 0.5;
+      c.inputs.forEach((ch, j) => { place(ch, "c" + i + "." + j, "consequence", H - 1, l, along + d.L); l += width(ch); });
+      left += cw(c);
+    });
+    // Gates and wires
+    const byKey = Object.fromEntries(nodes.map((n) => [n.key, n]));
+    for (const n of nodes) {
+      const hasWire = /^c\d+$/.test(n.key);
+      if (!isGateNode(n.node) || (!n.node.inputs.length && !hasWire)) continue;
+      const g = n.along + d.ext + GAP + GATE / 2;
+      const gIn = g + GATE / 2;
+      const bus = gIn + (d.L - 2 * d.ext - GAP - GATE) / 2;
+      gates.push({ key: n.key, gate: n.node.gate, at: pt(n.b, g) });
+      wires.push([pt(n.b, n.along + d.ext), pt(n.b, g - GATE / 2)]);
+      n.node.inputs.forEach((_, i) => {
+        const ch = byKey[n.key + "." + i];
+        wires.push([pt(n.b, gIn), pt(n.b, bus), pt(ch.b, bus), pt(ch.b, ch.along - d.ext)]);
+      });
+      if (hasWire) {
+        const w = wireBs.find((x) => x.parent === n.key);
+        wires.push([pt(n.b, gIn), pt(n.b, bus), pt(w.b, bus), pt(w.b, -d.L / 2)]);
+      }
+    }
+    if (wireBs.length) {
+      wires.push([pt(0, -d.ext), pt(0, -d.L / 2)]);
+      const bs = wireBs.map((w) => w.b).concat(0);
+      wires.push([pt(Math.min(...bs), -d.L / 2), pt(Math.max(...bs), -d.L / 2)]);
+    }
+    for (const n of nodes) {
+      const kind = isRef(n.node) ? m.events[n.node.ref]?.kind : isTransfer(n.node) ? "transfer" : null;
+      if (kind) symbols.push({ kind, at: pt(n.b, n.along + d.ext + 12), house: kind === "house" ? m.events[n.node.ref].state : null });
+    }
+    // Screen coordinates
+    const placed = nodes.map((n) => { const [x, y] = pt(n.b, n.along); return { ...n, x, y }; });
+    const xs = placed.map((n) => n.x), ys = placed.map((n) => n.y);
+    const minX = Math.min(...xs) - NODE_W / 2 - MARGIN, minY = Math.min(...ys) - NODE_H / 2 - MARGIN;
+    const maxX = Math.max(...xs) + NODE_W / 2 + MARGIN, maxY = Math.max(...ys) + NODE_H / 2 + MARGIN;
+    const off = ([x, y]) => [x - minX, y - minY];
+    return {
+      width: maxX - minX, height: maxY - minY, rot: d.rot,
+      nodes: placed.map((n) => ({ ...n, x: n.x - minX, y: n.y - minY })),
+      wires: wires.map((w) => w.map(off)), gates: gates.map((g) => ({ ...g, at: off(g.at) })), symbols: symbols.map((s) => ({ ...s, at: off(s.at) })),
+    };
+  }
+
+  // ---------------------------------------------------------------- state
+
+  let model;
+  let savedText;
+  let history = [], future = [];
+  let selectedKey = null, indicatedKey = null;
+  let orientation = "vertical";
+  let lastLayout = null;
+  const $ = (s) => document.querySelector(s);
+  const canvas = $("#canvas");
+
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* private window */ } },
+  };
+
+  function persist() { store.set(STORE.analysis, JSON.stringify({ text: serialize(model), saved: savedText })); }
+
+  /** One user action is one undoable step (4.14). */
+  function commit(mutate, message) {
+    const before = serialize(model);
+    const draft = clone(model);
+    if (mutate(draft) === false) return false;
+    tidy(draft);
+    if (serialize(draft) === before) return false;
+    history.push(before);
+    if (history.length > HISTORY_STEPS) history.shift();
+    future = [];
+    model = draft;
+    persist();
+    render();
+    if (message) status(message);
+    return true;
+  }
+
+  function undo() {
+    if (!history.length) return status("Nothing to undo");
+    future.push(serialize(model));
+    model = normalise(JSON.parse(history.pop()));
+    keepSelection(); persist(); render(); status("Undo");
+  }
+  function redo() {
+    if (!future.length) return status("Nothing to redo");
+    history.push(serialize(model));
+    model = normalise(JSON.parse(future.pop()));
+    keepSelection(); persist(); render(); status("Redo");
+  }
+  function keepSelection() {
+    if (selectedKey && !findKey(model, selectedKey)) selectedKey = null;
+    if (indicatedKey && !findKey(model, indicatedKey)) indicatedKey = null;
+  }
+  const hasUnsavedChanges = () => serialize(model) !== savedText;
+
+  let statusTimer;
+  function status(text, kind) {
+    const el = $("#status-message");
+    el.textContent = text;
+    el.className = "status-message show" + (kind ? " " + kind : "");
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => el.classList.remove("show"), kind === "warning" ? 5000 : 2500);
+  }
+
+  // ---------------------------------------------------------------- rendering
+
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const ICON_LINK = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M5 7l2-2M4.2 5.6L3 6.8a1.6 1.6 0 0 0 2.2 2.2l1.2-1.2M7.8 6.4L9 5.2A1.6 1.6 0 0 0 6.8 3L5.6 4.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>';
+  const ICON_REPEAT = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 5a4 4 0 0 1 7-2.2M10 7a4 4 0 0 1-7 2.2M9 1v2H7M3 11V9h2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const GATE_PATH = {
+    and: "M-13 15 L-13 0 A13 13 0 0 1 13 0 L13 15 Z",
+    or: "M-14 15 Q0 7 14 15 Q12 -3 0 -15 Q-12 -3 -14 15 Z",
+  };
+  const SYMBOL = {
+    basic: '<circle r="8"/>',
+    undeveloped: '<path d="M0 -9 L9 0 L0 9 L-9 0 Z"/>',
+    house: '<path d="M0 -9 L9 -2 L9 8 L-9 8 L-9 -2 Z"/>',
+    transfer: '<path d="M0 -9 L9 8 L-9 8 Z"/>',
+  };
+
+  function render() {
+    const occ = occurrences(model);
+    const L = (lastLayout = layout(model, orientation));
+    const parts = [`<svg class="diagram" xmlns="http://www.w3.org/2000/svg" width="${L.width}" height="${L.height}" role="img" aria-label="Cause-consequence diagram">`];
+    for (const w of L.wires) parts.push(`<polyline class="wire" points="${w.map((p) => p.join(",")).join(" ")}"/>`);
+    for (const g of L.gates) parts.push(`<g class="gate" transform="translate(${g.at[0]},${g.at[1]}) rotate(${L.rot})"><title>${g.gate.toUpperCase()} gate</title><path d="${GATE_PATH[g.gate]}"/></g>`);
+    for (const s of L.symbols) {
+      const title = { basic: "Basic event", undeveloped: "Undeveloped event", house: "House event: " + (s.house ? "occurs" : "does not occur"), transfer: "Transfer" }[s.kind];
+      parts.push(`<g class="symbol" transform="translate(${s.at[0]},${s.at[1]}) rotate(${L.rot})"><title>${title}</title>${SYMBOL[s.kind]}${s.kind === "house" && !s.house ? '<path d="M-9 8 L9 -2" />' : ""}</g>`);
+    }
+    for (const n of L.nodes) {
+      const node = n.node;
+      const ev = isRef(node) ? model.events[node.ref] : null;
+      const id = isRef(node) ? node.ref : isTransfer(node) ? node.transfer : node.id;
+      const cls = ["node-box", n.key === "t" ? "top" : /^c\d+$/.test(n.key) ? "consequence" : isTransfer(node) ? "transfer" : isGateNode(node) ? "intermediate" : ev.kind];
+      if (ev?.barrier) cls.push("status-" + ev.barrier.status);
+      const corners = [`<span class="corner id">${esc(id)}</span>`];
+      if (ev?.barrier) corners.push(`<span class="corner link" data-link="${esc(ev.barrier.ref)}" title="Linked to barrier ${esc(ev.barrier.ref)} (${STATUS_TEXT[ev.barrier.status]}). Click shows the occurrences.">${ICON_LINK}${STATUS_LETTER[ev.barrier.status]}</span>`);
+      if (isRef(node) && occ[node.ref] > 1) corners.push(`<span class="corner repeat" title="Repeated event: ${occ[node.ref]} occurrences">${ICON_REPEAT}${occ[node.ref]}</span>`);
+      const sel = n.key === selectedKey ? " is-selected" : "";
+      const ind = n.key === indicatedKey ? " is-indicated" : "";
+      parts.push(`<foreignObject class="node${sel}${ind}" data-key="${n.key}" x="${n.x - NODE_W / 2}" y="${n.y - NODE_H / 2}" width="${NODE_W}" height="${NODE_H}">`
+        + `<div xmlns="http://www.w3.org/1999/xhtml" class="${cls.join(" ")}" title="${esc(nodeLabel(model, node))}"><span class="label">${esc(nodeLabel(model, node)) || "&#160;"}</span>${corners.join("")}</div></foreignObject>`);
+    }
+    parts.push("</svg>");
+    canvas.innerHTML = parts.join("");
+    renderProps();
+    renderResults();
+    document.querySelectorAll("[data-action=orientVertical]").forEach((b) => b.setAttribute("aria-pressed", String(orientation === "vertical")));
+    document.querySelectorAll("[data-action=orientHorizontal]").forEach((b) => b.setAttribute("aria-pressed", String(orientation === "horizontal")));
+  }
+
+  function fmt(p) {
+    if (p === 0) return "0";
+    return p < 0.01 ? p.toExponential(2) : p.toPrecision(3);
+  }
+
+  function renderResults() {
+    const el = $("#results");
+    let ex;
+    try { ex = expressions(model); } catch (e) { el.innerHTML = `<p>${esc(e.message)}</p>`; return; }
+    const rows = [["TE", model.top.label, ex.top], ...model.consequences.map((c, i) => [c.id, c.label, ex.consequences[i]])];
+    const results = rows.map(([id, label, e]) => ({ id, label, ...probability(e, model.events) }));
+    const missing = [...new Set(results.flatMap((r) => r.missing || []))];
+    const quantified = !missing.length;
+    const cs = cutSets(ex.top);
+    const html = [`<div class="props"><label for="f-title">Title</label><input id="f-title" type="text" maxlength="${MAX_LABEL}" value="${esc(model.title)}"></div>`];
+    html.push(`<table><thead><tr><th>Event</th><th>${quantified ? "Probability" : "Qualitative"}</th></tr></thead><tbody>`);
+    for (const r of results) html.push(`<tr><td><b>${esc(r.id)}</b> ${esc(r.label)}</td><td class="num">${r.value === null || r.value === undefined ? (r.tooMany ? "too many repeated events" : "–") : fmt(r.value)}</td></tr>`);
+    html.push("</tbody></table>");
+    if (!quantified) html.push(`<p class="muted small">Qualitative analysis. To quantify, give a probability to ${missing.length === 1 ? "the event" : "the events"} ${missing.map(esc).join(", ")}.</p>`);
+    html.push(`<h3 class="small muted" style="margin:4px 0 0">Minimal cut sets of the top event</h3>`);
+    if (cs === null) html.push(`<p class="muted small">More than ${MAX_CUT_SETS} cut sets.</p>`);
+    else if (!cs.length) html.push(`<p class="muted small">None: the top event cannot occur.</p>`);
+    else html.push(`<ol class="cutsets">${cs.slice(0, 50).map((s) => `<li>${s.length ? s.map((v) => `<span class="chip" title="${esc(model.events[v].label)}">${esc(v)}</span>`).join("") : "Always (house events only)"}</li>`).join("")}</ol>${cs.length > 50 ? `<p class="muted small">${cs.length - 50} more.</p>` : ""}`);
+    el.innerHTML = html.join("");
+    const t = $("#f-title");
+    t.addEventListener("change", () => commit((m) => { m.title = t.value; }, "Title changed"));
+  }
+
+  function renderProps() {
+    const el = $("#props");
+    const hit = selectedKey && findKey(model, selectedKey);
+    if (!hit) { el.innerHTML = '<p class="muted">Select an event in the diagram to see and change it.</p>'; return; }
+    const node = hit.node;
+    const f = [];
+    const row = (label, id, control) => f.push(`<label for="${id}">${label}</label>${control}`);
+    if (isTransfer(node)) {
+      const opts = intermediates(model).map((g) => `<option value="${esc(g.id)}"${g.id === node.transfer ? " selected" : ""}>${esc(g.id)} ${esc(g.label)}</option>`).join("");
+      row("Transfer to", "f-transfer", `<select id="f-transfer">${opts}</select>`);
+    } else {
+      const label = nodeLabel(model, node);
+      row("Text", "f-label", `<textarea id="f-label" maxlength="${MAX_LABEL}">${esc(label)}</textarea>`);
+    }
+    if (isGateNode(node)) {
+      row("Gate", "f-gate", `<select id="f-gate">${GATES.map((g) => `<option value="${g}"${g === node.gate ? " selected" : ""}>${g.toUpperCase()}</option>`).join("")}</select>`);
+      const events = Object.entries(model.events).map(([id, ev]) => `<option value="ref:${esc(id)}">${esc(id)} ${esc(ev.label)}</option>`).join("");
+      const gates = intermediates(model).filter((g) => g !== node).map((g) => `<option value="transfer:${esc(g.id)}">Transfer to ${esc(g.id)} ${esc(g.label)}</option>`).join("");
+      row("Add input", "f-add", `<select id="f-add"><option value="">Existing event or transfer…</option>${events}${gates}</select>`);
+    }
+    if (isRef(node)) {
+      const ev = model.events[node.ref];
+      row("Kind", "f-kind", `<select id="f-kind">${KINDS.map((k) => `<option value="${k}"${k === ev.kind ? " selected" : ""}>${k}</option>`).join("")}</select>`);
+      if (ev.kind === "house") row("Occurs", "f-state", `<select id="f-state"><option value="true"${ev.state ? " selected" : ""}>yes (on)</option><option value="false"${ev.state ? "" : " selected"}>no (off)</option></select>`);
+      else row("Probability", "f-p", `<input id="f-p" type="text" inputmode="decimal" placeholder="e.g. 1e-3" value="${typeof ev.p === "number" ? ev.p : ""}">`);
+      row("Barrier", "f-barrier", `<input id="f-barrier" type="text" placeholder="Id in the barrier library" value="${esc(ev.barrier?.ref || "")}">`);
+      if (ev.barrier) row("Status", "f-status", `<select id="f-status">${STATUSES.map((s) => `<option value="${s}"${s === ev.barrier.status ? " selected" : ""}>${STATUS_TEXT[s]}</option>`).join("")}</select>`);
+      const n = occurrences(model)[node.ref];
+      if (n > 1) f.push(`<p class="wide muted small">Repeated event: ${n} occurrences. A change applies to all of them.</p>`);
+    }
+    el.innerHTML = `<div class="props"><span class="small muted">Id</span><b>${esc(isTransfer(node) ? "→ " + node.transfer : node.ref || node.id)}</b>${f.join("")}</div>`;
+    const on = (id, ev, fn) => { const c = document.getElementById(id); if (c) c.addEventListener(ev, () => fn(c)); };
+    on("f-label", "change", (c) => setLabel(selectedKey, c.value));
+    on("f-gate", "change", (c) => commit((m) => { findKey(m, selectedKey).node.gate = c.value; }, "Gate changed"));
+    on("f-transfer", "change", (c) => commit((m) => { findKey(m, selectedKey).node.transfer = c.value; }, "Transfer changed"));
+    on("f-add", "change", (c) => {
+      const [type, id] = c.value.split(/:(.*)/);
+      commit((m) => { findKey(m, selectedKey).node.inputs.push(type === "ref" ? { ref: id } : { transfer: id }); }, type === "ref" ? `${id} added again; it is the same event` : `Transfer to ${id} added`);
+    });
+    const evOf = (m) => m.events[findKey(m, selectedKey).node.ref];
+    on("f-kind", "change", (c) => commit((m) => { const ev = evOf(m); ev.kind = c.value; if (ev.kind === "house") { ev.state = true; delete ev.p; } else delete ev.state; }, "Kind changed"));
+    on("f-state", "change", (c) => commit((m) => { evOf(m).state = c.value === "true"; }, "Condition changed"));
+    on("f-p", "change", (c) => {
+      const v = c.value.trim().replace(",", ".");
+      if (v === "") return commit((m) => { delete evOf(m).p; }, "Probability removed");
+      const p = Number(v);
+      if (!(p >= 0 && p <= 1)) { status("The probability must be a number between 0 and 1.", "warning"); c.value = evOf(model).p ?? ""; return; }
+      commit((m) => { evOf(m).p = p; }, "Probability changed");
+    });
+    on("f-barrier", "change", (c) => commit((m) => {
+      const ev = evOf(m); const ref = c.value.trim();
+      if (!ref) delete ev.barrier; else ev.barrier = { ref, status: ev.barrier?.status || "unknown" };
+    }, c.value.trim() ? "Linked to barrier " + c.value.trim() : "Barrier link removed"));
+    on("f-status", "change", (c) => commit((m) => { evOf(m).barrier.status = c.value; }, "Status changed"));
+  }
+
+  // ---------------------------------------------------------------- commands
+
+  function setLabel(key, text) {
+    const hit = findKey(model, key);
+    if (!hit || isTransfer(hit.node)) return;
+    text = text.replace(/\s*\n\s*/g, " ").trim();
+    if (text.length > MAX_LABEL) status(`The text is ${text.length} characters; the limit is ${MAX_LABEL}.`, "warning");
+    const n = isRef(hit.node) ? occurrences(model)[hit.node.ref] : 1;
+    const changed = commit((m) => {
+      const h = findKey(m, key);
+      if (isRef(h.node)) m.events[h.node.ref].label = text; else h.node.label = text;
+    });
+    if (changed && n > 1) status(`The event occurs ${n} times; the new text applies to all of them. Ctrl/⌘+Z undoes it.`, "warning");
+  }
+
+  function selectedGateKey() {
+    const key = selectedKey || "t";
+    const hit = findKey(model, key);
+    if (!isGateNode(hit.node)) { status("Select the top event, a gate event or a consequence first."); return null; }
+    return key;
+  }
+
+  const actions = {
+    newAnalysis: async () => {
+      const unsaved = hasUnsavedChanges();
+      const answer = await confirmDialog("Replace the analysis with a small example?", unsaved ? "The analysis has changes that are not saved. Choose Save first to keep them in a file. Ctrl/⌘+Z undoes New." : "Ctrl/⌘+Z undoes New.", unsaved, "New");
+      if (answer === "save") actions.exportState();
+      if (answer !== "ok" && answer !== "save") return;
+      selectedKey = indicatedKey = null;
+      commit((m) => { Object.keys(m).forEach((k) => delete m[k]); Object.assign(m, example()); }, "New analysis. Ctrl/⌘+Z undoes it.");
+    },
+    importState: () => $("#import-state-file").click(),
+    exportState: () => {
+      const text = serialize(model);
+      const blob = new Blob([text], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = (model.title || "analysis").trim().replace(/[^\p{L}\p{N}._-]+/gu, "-").replace(/^-+|-+$/g, "").toLowerCase() + ".feta.json";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      savedText = text; persist(); status("Saved");
+    },
+    undo, redo,
+    toggleHelp: () => { const d = $("#help-dialog"); d.open ? d.close() : d.showModal(); },
+    closeHelp: () => $("#help-dialog").close(),
+    toggleTheme: () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"),
+    orientVertical: () => setOrientation("vertical"),
+    orientHorizontal: () => setOrientation("horizontal"),
+    addInput: () => {
+      const key = selectedGateKey(); if (!key) return;
+      let id;
+      commit((m) => { id = nextId(m, "E"); m.events[id] = { kind: "basic", label: "New event" }; findKey(m, key).node.inputs.push({ ref: id }); }, "Event added");
+      selectedKey = key + "." + (findKey(model, key).node.inputs.length - 1); render(); editNode(selectedKey);
+    },
+    addGateEvent: () => {
+      const key = selectedGateKey(); if (!key) return;
+      commit((m) => {
+        const g = nextId(m, "G"); const e = nextId(m, "E");
+        m.events[e] = { kind: "basic", label: "New event" };
+        findKey(m, key).node.inputs.push({ id: g, label: "New gate event", gate: "or", inputs: [{ ref: e }] });
+      }, "Gate event added");
+      selectedKey = key + "." + (findKey(model, key).node.inputs.length - 1); render(); editNode(selectedKey);
+    },
+    addConsequence: () => {
+      commit((m) => { m.consequences.push({ id: nextId(m, "C"), label: "New consequence", gate: "and", inputs: [] }); }, "Consequence added");
+      selectedKey = "c" + (model.consequences.length - 1); render(); editNode(selectedKey);
+    },
+    toggleGate: () => {
+      const key = selectedGateKey(); if (!key) return;
+      commit((m) => { const n = findKey(m, key).node; n.gate = n.gate === "and" ? "or" : "and"; }, "Gate changed");
+    },
+    deleteSelected: () => {
+      if (!selectedKey) return status("Select an event first.");
+      if (selectedKey === "t") return status("The top event cannot be deleted.");
+      const key = selectedKey;
+      commit((m) => {
+        const h = findKey(m, key);
+        if (/^c\d+$/.test(key)) m.consequences.splice(h.index, 1); else h.parent.inputs.splice(h.index, 1);
+      }, "Deleted. Ctrl/⌘+Z undoes it.");
+      selectedKey = null; indicatedKey = null; render();
+    },
+  };
+
+  function setTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    document.querySelectorAll(".theme-toggle").forEach((b) => b.setAttribute("aria-checked", String(theme === "dark")));
+    store.set(STORE.theme, theme);
+  }
+  function setOrientation(o) {
+    orientation = o; store.set(STORE.orientation, o); render();
+    if (selectedKey) scrollToKey(selectedKey);
+  }
+
+  function confirmDialog(text, detail, offerSave, okText) {
+    const d = $("#confirm-dialog");
+    $("#confirm-text").textContent = text;
+    $("#confirm-detail").textContent = detail || "";
+    $("#confirm-save").hidden = !offerSave;
+    $("#confirm-ok").textContent = okText || "OK";
+    d.returnValue = "cancel";
+    d.showModal();
+    $("#confirm-ok").focus();
+    return new Promise((resolve) => d.addEventListener("close", () => resolve(d.returnValue), { once: true }));
+  }
+
+  async function openFile(file) {
+    let obj;
+    try { obj = JSON.parse(await file.text()); } catch (_) { return status("The file is not valid JSON.", "warning"); }
+    const { errors, warnings } = validate(obj);
+    if (errors.length) return status("The file cannot be opened:\n" + errors.slice(0, 5).join("\n"), "warning");
+    if (hasUnsavedChanges()) {
+      const a = await confirmDialog(`Open ${file.name}?`, "The analysis that is open has changes that are not saved.", true, "Open");
+      if (a === "save") actions.exportState();
+      if (a !== "ok" && a !== "save") return;
+    }
+    model = normalise(obj);
+    savedText = serialize(model);
+    history = []; future = []; // Open… starts a new history (4.14)
+    selectedKey = indicatedKey = null;
+    persist(); render();
+    status(warnings.length ? warnings.join("\n") : `Opened ${file.name}`, warnings.length ? "warning" : undefined);
+  }
+
+  // ---------------------------------------------------------------- interaction
+
+  function scrollToKey(key, flash) {
+    const el = canvas.querySelector(`.node[data-key="${key}"]`);
+    if (!el) return;
+    el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (flash) { el.classList.remove("is-hit"); void el.getBoundingClientRect(); el.classList.add("is-hit"); }
+  }
+  /** Select without redrawing the diagram, so a double-click lands on the same element. */
+  function select(key) {
+    selectedKey = key;
+    indicate(key);
+    canvas.querySelectorAll(".node.is-selected").forEach((e) => e.classList.remove("is-selected"));
+    canvas.querySelector(`.node[data-key="${key}"]`)?.classList.add("is-selected");
+    renderProps();
+    scrollToKey(key);
+  }
+  function indicate(key) {
+    if (indicatedKey === key) return;
+    indicatedKey = key;
+    canvas.querySelectorAll(".node.is-indicated").forEach((e) => e.classList.remove("is-indicated"));
+    if (key) canvas.querySelector(`.node[data-key="${key}"]`)?.classList.add("is-indicated");
+  }
+
+  /** Design principle 5.2: the arrows follow the screen. Same row or column first, then nearest; stay at the edge. */
+  function move(dx, dy) {
+    const nodes = lastLayout.nodes;
+    const from = nodes.find((n) => n.key === (indicatedKey || selectedKey)) || nodes.find((n) => n.key === "t");
+    if (!indicatedKey && !selectedKey) { indicate(from.key); scrollToKey(from.key); return; }
+    const cand = nodes.filter((n) => n !== from && ((n.x - from.x) * dx + (n.y - from.y) * dy) > 1);
+    const ahead = (n) => Math.abs(dx ? n.x - from.x : n.y - from.y);
+    const side = (n) => Math.abs(dx ? n.y - from.y : n.x - from.x);
+    const inLine = cand.filter((n) => side(n) < (dx ? NODE_H : NODE_W));
+    const pool = inLine.length ? inLine : cand;
+    pool.sort((a, b) => (ahead(a) + 3 * side(a)) - (ahead(b) + 3 * side(b)));
+    if (pool[0]) { indicate(pool[0].key); scrollToKey(pool[0].key); }
+  }
+
+  let editing = null;
+  function editNode(key) {
+    const hit = findKey(model, key);
+    if (!hit) return;
+    if (isTransfer(hit.node)) return status("A transfer shows the text of its gate event; edit that event instead.");
+    const n = lastLayout.nodes.find((x) => x.key === key);
+    closeEditor(false);
+    const ta = document.createElement("textarea");
+    ta.className = "node-editor";
+    ta.maxLength = MAX_LABEL;
+    ta.value = nodeLabel(model, hit.node);
+    ta.setAttribute("aria-label", "Text of " + (hit.node.ref || hit.node.id));
+    Object.assign(ta.style, { left: n.x - NODE_W / 2 + "px", top: n.y - NODE_H / 2 + "px", width: NODE_W + "px", height: NODE_H + "px" });
+    canvas.appendChild(ta);
+    editing = { key, ta };
+    ta.focus(); ta.select();
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); closeEditor(true); }
+      else if (e.key === "Escape") { e.preventDefault(); closeEditor(false); }
+      e.stopPropagation();
+    });
+    ta.addEventListener("blur", () => closeEditor(true));
+  }
+  function closeEditor(apply) {
+    if (!editing) return;
+    const { key, ta } = editing;
+    editing = null;
+    const value = ta.value;
+    ta.remove();
+    if (apply) setLabel(key, value);
+    canvas.focus({ preventScroll: true });
+  }
+
+  function closeMenus() { document.querySelectorAll(".popover, .context-menu").forEach((e) => e.remove()); }
+
+  function linkOccurrences(ref) {
+    return lastLayout.nodes.filter((n) => isRef(n.node) && model.events[n.node.ref]?.barrier?.ref === ref);
+  }
+  function showLinks(ref, fromKey, x, y) {
+    closeMenus();
+    const occ = linkOccurrences(ref);
+    const others = occ.filter((n) => n.key !== fromKey);
+    if (others.length === 1) { select(others[0].key); scrollToKey(others[0].key, true); return; }
+    const pop = document.createElement("div");
+    pop.className = "popover";
+    pop.setAttribute("role", "menu");
+    pop.innerHTML = `<h3>Barrier ${esc(ref)}: ${occ.length} ${occ.length === 1 ? "occurrence" : "occurrences"} here</h3>`
+      + occ.map((n) => `<button type="button" role="menuitem" data-go="${n.key}">${esc(n.node.ref)} ${esc(nodeLabel(model, n.node))}${n.key === fromKey ? " (this)" : ""}</button>`).join("")
+      + `<p class="muted small" style="margin:6px 8px 2px">The link points to the barrier in the shared library, not to a diagram.</p>`;
+    placeMenu(pop, x, y);
+  }
+  function placeMenu(el, x, y) {
+    document.body.appendChild(el);
+    const r = el.getBoundingClientRect();
+    el.style.left = Math.min(x, innerWidth - r.width - 8) + "px";
+    el.style.top = Math.min(y, innerHeight - r.height - 8) + "px";
+    el.querySelector("button")?.focus();
+  }
+  function contextMenu(key, x, y) {
+    closeMenus();
+    const hit = findKey(model, key);
+    const ev = isRef(hit.node) ? model.events[hit.node.ref] : null;
+    const menu = document.createElement("div");
+    menu.className = "context-menu";
+    menu.setAttribute("role", "menu");
+    const items = [];
+    if (ev?.barrier) items.push(["Show links", () => showLinks(ev.barrier.ref, key, x, y)]);
+    if (!isTransfer(hit.node)) items.push(["Edit text", () => editNode(key)]);
+    if (isGateNode(hit.node)) items.push(["Add input", () => actions.addInput()], ["Switch AND/OR", () => actions.toggleGate()]);
+    if (key !== "t") items.push(["Delete", () => actions.deleteSelected()]);
+    menu.innerHTML = items.map(([t], i) => `<button type="button" role="menuitem" data-item="${i}">${t}</button>`).join("");
+    menu.addEventListener("click", (e) => { const b = e.target.closest("[data-item]"); if (!b) return; closeMenus(); items[+b.dataset.item][1](); });
+    placeMenu(menu, x, y);
+  }
+
+  canvas.addEventListener("click", (e) => {
+    const link = e.target.closest(".link");
+    const node = e.target.closest(".node");
+    if (node) select(node.dataset.key);
+    if (link) { e.stopPropagation(); showLinks(link.dataset.link, node.dataset.key, e.clientX, e.clientY); return; }
+    if (!node && e.target.closest("svg")) { selectedKey = null; render(); }
+    closeMenus();
+  });
+  canvas.addEventListener("dblclick", (e) => { const node = e.target.closest(".node"); if (node) { select(node.dataset.key); editNode(node.dataset.key); } });
+  canvas.addEventListener("contextmenu", (e) => {
+    const node = e.target.closest(".node");
+    if (!node) return;
+    e.preventDefault();
+    select(node.dataset.key);
+    contextMenu(node.dataset.key, e.clientX, e.clientY);
+  });
+  canvas.addEventListener("mouseover", (e) => { const node = e.target.closest(".node"); if (node) indicate(node.dataset.key); });
+  document.addEventListener("click", (e) => {
+    const go = e.target.closest("[data-go]");
+    if (go) { closeMenus(); select(go.dataset.go); scrollToKey(go.dataset.go, true); return; }
+    if (!e.target.closest(".popover, .context-menu")) closeMenus();
+    const b = e.target.closest("[data-action]");
+    if (b && actions[b.dataset.action]) actions[b.dataset.action]();
+  });
+  $("#import-state-file").addEventListener("change", (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) openFile(f); });
+
+  document.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const inField = e.target.closest?.("input, textarea, select, [contenteditable]");
+    if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); return actions.exportState(); }
+    if (mod && e.key.toLowerCase() === "o") { e.preventDefault(); return actions.importState(); }
+    if (inField || document.querySelector("dialog[open]")) return; // a field's own undo; dialogs handle their keys
+    if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
+    if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); return redo(); }
+    if (mod || e.altKey) return;
+    const menuOpen = document.querySelector(".popover, .context-menu");
+    if (menuOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      const items = [...menuOpen.querySelectorAll("button")];
+      const i = items.indexOf(document.activeElement);
+      items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+      return;
+    }
+    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    if (arrows[e.key]) { e.preventDefault(); closeMenus(); return move(...arrows[e.key]); }
+    if (e.key === "Escape") { closeMenus(); if (selectedKey) { selectedKey = null; render(); } return; }
+    const onButton = e.target.closest?.("button"); // Space and Enter press the focused button
+    if (e.key === " " && !onButton) { e.preventDefault(); if (indicatedKey) select(indicatedKey); return; }
+    if (e.key === "Enter" && !onButton) { e.preventDefault(); const k = selectedKey || indicatedKey; if (k) { select(k); editNode(k); } return; }
+    if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); return actions.deleteSelected(); }
+    if (e.key === "?") return actions.toggleHelp();
+    const keys = { i: "addInput", g: "addGateEvent", q: "addConsequence", o: "toggleGate" };
+    if (keys[e.key.toLowerCase()]) { e.preventDefault(); actions[keys[e.key.toLowerCase()]](); }
+  });
+
+  // ---------------------------------------------------------------- start
+
+  function start() {
+    setTheme(store.get(STORE.theme) === "dark" ? "dark" : "light");
+    orientation = store.get(STORE.orientation) === "horizontal" ? "horizontal" : "vertical";
+    let restored = null;
+    try {
+      const s = JSON.parse(store.get(STORE.analysis) || "null");
+      if (s && !validate(JSON.parse(s.text)).errors.length) restored = s;
+    } catch (_) { /* nothing stored, or not readable */ }
+    if (restored) { model = normalise(JSON.parse(restored.text)); savedText = restored.saved ?? serialize(model); }
+    else { model = normalise(example()); savedText = serialize(model); }
+    render();
+  }
+
+  window.FetaEditor = {
+    formatNote,
+    getState: () => clone(model),
+    replaceState(next) {
+      const { errors } = validate(next);
+      if (errors.length) throw new Error(errors.join("\n"));
+      commit((m) => { Object.keys(m).forEach((k) => delete m[k]); Object.assign(m, normalise(next)); });
+    },
+    hasUnsavedChanges,
+    validate,
+    evaluate: () => {
+      const ex = expressions(model);
+      return {
+        top: { ...probability(ex.top, model.events), cutSets: cutSets(ex.top) },
+        consequences: model.consequences.map((c, i) => ({ id: c.id, ...probability(ex.consequences[i], model.events), cutSets: cutSets(ex.consequences[i]) })),
+      };
+    },
+    setOrientation,
+    example,
+  };
+
+  start();
+})();

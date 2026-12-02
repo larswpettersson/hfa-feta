@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="sv" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HFA FETA</title>
+  <!--
+    hfa-feta: Fault and Event Tree Analysis (cause-consequence diagrams), see docs/kravunderlag.md.
+    App logic: scripts/feta-app.js. Colours are copies of the HFA DS tokens (tokens.json in hfa-ds) under the
+    token names; tests/shared/tokens-sync.spec.mjs in hfa-ds compares them.
+  -->
+  <style>
+    :root {
+      --background-base: #EAF0F6;
+      --background-elevated: #FAFBFC;
+      --background-sunken: #E0E6EC;
+      --foreground-base: #0D1117;
+      --foreground-muted: #57606A;
+      --foreground-subtle: #8B949E;
+      --brand-primary: #D70000;
+      --brand-primary-subtle: #FFE5E5;
+      --brand-on-primary: #FFFFFF;
+      --info: #18456D;
+      --success: #346E4E;
+      --warning: #6D4501;
+      --error: #5D1A14;
+      --background-info: #7CB8F0;
+      --background-success: #B9EDC4;
+      --background-warning: #FAD153;
+      --background-error: #D79A96;
+      --font-sans: "Open Sans", Arial, sans-serif; /* font.family.base */
+      --font-mono: ui-monospace, Consolas, "Courier New", monospace; /* font.family.mono */
+    }
+    :root[data-theme="dark"] {
+      --background-base: #272C34;
+      --background-elevated: #383D45;
+      --background-sunken: #191E25;
+      --foreground-base: #FAFBFC;
+      --foreground-muted: #C9D1D9;
+      --foreground-subtle: #9CA3AF;
+      --brand-primary: #FF4444;
+      --brand-primary-subtle: #3D1515;
+      --brand-on-primary: #FFFFFF;
+      --info: #94C7F5;
+      --success: #B7FFC6;
+      --warning: #EBCB7B;
+      --error: #EEA090;
+      --background-info: #133B63;
+      --background-success: #2B5945;
+      --background-warning: #544A06;
+      --background-error: #502E24;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body { margin: 0; font-family: var(--font-sans); font-size: 14px; line-height: 1.5; color: var(--foreground-base); background: var(--background-base); }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    .app { display: flex; flex-direction: column; height: 100vh; padding: 16px 24px 24px; gap: 16px; }
+
+    /* Title bar (design principles 4.10) */
+    .titlebar { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border: 1px solid var(--foreground-muted); border-radius: 8px; background: var(--background-elevated); flex: none; }
+    .app-title { margin: 0; font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .app-title .mark { width: 10px; height: 10px; border-radius: 2px; background: var(--brand-primary); }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex: 1; flex-wrap: wrap; }
+    .toolbar .theme-toggle { margin-left: auto; }
+    .action-btn { height: 28px; padding: 0 12px; border: 1px solid var(--foreground-muted); border-radius: 4px; background: var(--background-elevated); cursor: pointer; white-space: nowrap; }
+    .action-btn:hover { border-color: var(--foreground-base); background: var(--background-sunken); }
+    .action-btn:active, .action-btn[aria-pressed="true"] { background: var(--background-sunken); border-color: var(--foreground-base); }
+    .action-btn.primary { background: var(--brand-primary); border-color: var(--brand-primary); color: var(--brand-on-primary); font-weight: 700; }
+    .action-btn:disabled { opacity: .5; cursor: default; }
+    .ul { text-decoration: underline; }
+    button.theme-toggle { position: relative; width: 44px; height: 24px; padding: 0; margin: 0; flex: none; cursor: pointer;
+      background: var(--background-sunken); border: 1px solid var(--foreground-muted); border-radius: 12px; }
+    button.theme-toggle:hover { border-color: var(--foreground-base); }
+    button.theme-toggle .knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 9px; display: flex; align-items: center; justify-content: center;
+      background: var(--background-elevated); border: 1px solid var(--foreground-muted); color: var(--foreground-base); transition: left .15s; }
+    button.theme-toggle .knob svg { width: 14px; height: 14px; }
+    button.theme-toggle .knob .moon, button.theme-toggle[aria-checked="true"] .knob .sun { display: none; }
+    button.theme-toggle[aria-checked="true"] .knob .moon { display: block; }
+    button.theme-toggle[aria-checked="true"] .knob { left: 22px; }
+
+    /* Work area: diagram panel and side panel */
+    .work { display: flex; gap: 16px; flex: 1 1 auto; min-height: 0; }
+    .panel { display: flex; flex-direction: column; background: var(--background-elevated); border: 1px solid var(--foreground-muted); border-radius: 8px; padding: 12px 16px 16px; gap: 12px; min-height: 0; }
+    .panel-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: none; }
+    .panel-head h2 { margin: 0 8px 0 0; font-size: 16px; font-weight: 700; }
+    .diagram-panel { flex: 1 1 auto; min-width: 0; }
+    .side { flex: 0 0 320px; display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; }
+    .canvas { position: relative; flex: 1 1 auto; overflow: auto; background: var(--background-base); border-radius: 4px; outline: none; }
+    .canvas:focus-visible { box-shadow: 0 0 0 2px var(--foreground-muted); }
+    .view-switch { margin-left: auto; display: flex; gap: 0; }
+    .view-switch .action-btn { border-radius: 0; }
+    .view-switch .action-btn:first-child { border-radius: 4px 0 0 4px; }
+    .view-switch .action-btn:last-child { border-radius: 0 4px 4px 0; margin-left: -1px; }
+
+    /* Diagram */
+    svg.diagram { display: block; }
+    .wire { fill: none; stroke: var(--foreground-muted); stroke-width: 1.5; }
+    .gate path { fill: var(--background-elevated); stroke: var(--foreground-base); stroke-width: 1.5; }
+    .gate text { font-size: 12px; font-weight: 700; fill: var(--foreground-base); }
+    .symbol { fill: var(--background-elevated); stroke: var(--foreground-base); stroke-width: 1.5; }
+    .node-box { width: 100%; height: 100%; position: relative; display: flex; align-items: center; justify-content: center; text-align: center;
+      padding: 16px 10px; border: 1.5px solid var(--foreground-base); border-radius: 2px; background: var(--background-elevated); cursor: pointer;
+      font-size: 14px; line-height: 1.25; overflow: hidden; overflow-wrap: anywhere; user-select: none; }
+    .node-box .label { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .node-box.top { border: 3px solid var(--foreground-base); font-weight: 700; }
+    .node-box.consequence { border-radius: 16px; }
+    .node-box.transfer .label::before { content: "→ "; }
+    .node-box .corner { position: absolute; font-size: 12px; line-height: 1; color: var(--foreground-muted); display: flex; align-items: center; gap: 2px; }
+    .node-box .id { top: 3px; left: 5px; font-weight: 700; }
+    .node-box .link { bottom: 2px; left: 3px; padding: 1px 2px; border-radius: 3px; cursor: pointer; color: var(--foreground-base); }
+    .node-box .link:hover { background: var(--background-sunken); }
+    .node-box .repeat { bottom: 3px; right: 5px; }
+    .node-box .link svg, .node-box .repeat svg { width: 12px; height: 12px; }
+    /* Barrier status (the shared status colours): fill plus a letter in the link chip, so colour is never the only cue. */
+    .node-box.status-implemented { background: var(--background-success); }
+    .node-box.status-partly { background: var(--background-warning); }
+    .node-box.status-not-implemented { background: var(--background-error); }
+    .node-box.status-unknown { background: var(--background-sunken); border-style: dashed; }
+    .node.is-indicated .node-box { box-shadow: 0 0 0 3px color-mix(in srgb, var(--foreground-base) 35%, transparent); }
+    .node.is-selected .node-box { box-shadow: 0 0 0 3px var(--brand-primary); }
+    .node.is-hit .node-box { animation: hit 1s ease-out; }
+    @keyframes hit { from { box-shadow: 0 0 0 8px var(--brand-primary); } }
+    .node-editor { position: absolute; z-index: 5; resize: none; padding: 8px; border: 2px solid var(--brand-primary); border-radius: 2px; background: var(--background-elevated); font-size: 14px; line-height: 1.25; text-align: center; }
+
+    /* Side panel content */
+    .props { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; }
+    .props label { font-size: 12px; font-weight: 700; color: var(--foreground-muted); }
+    .props input, .props select, .props textarea { width: 100%; min-width: 0; height: 28px; padding: 2px 6px; border: 1px solid var(--foreground-muted); border-radius: 4px; background: var(--background-elevated); }
+    .props textarea { height: 64px; resize: vertical; }
+    .props .wide { grid-column: 1 / -1; }
+    .muted { color: var(--foreground-muted); }
+    .small { font-size: 12px; }
+    .results { display: flex; flex-direction: column; gap: 8px; }
+    .results table { border-collapse: collapse; width: 100%; }
+    .results th, .results td { text-align: left; padding: 2px 4px; border-bottom: 1px solid var(--background-sunken); vertical-align: top; }
+    .results th { font-size: 12px; font-weight: 700; color: var(--foreground-muted); }
+    .results td.num { text-align: right; font-family: var(--font-mono); font-size: 12px; white-space: nowrap; }
+    .cutsets { margin: 0; padding-left: 20px; }
+    .cutsets li { margin: 0 0 2px; }
+    .chip { display: inline-block; padding: 0 4px; border: 1px solid var(--foreground-muted); border-radius: 3px; font-size: 12px; margin: 0 2px 2px 0; }
+
+    /* Popover, context menu, dialogs, status */
+    .popover, .context-menu { position: fixed; z-index: 20; min-width: 200px; max-width: 320px; padding: 6px; border: 1px solid var(--foreground-muted); border-radius: 6px; background: var(--background-elevated); box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+    .popover h3 { margin: 2px 6px 6px; font-size: 12px; font-weight: 700; color: var(--foreground-muted); }
+    .popover button, .context-menu button { display: block; width: 100%; text-align: left; padding: 4px 8px; border: 0; border-radius: 4px; background: none; cursor: pointer; }
+    .popover button:hover, .context-menu button:hover, .popover button:focus, .context-menu button:focus { background: var(--background-sunken); outline: none; }
+    dialog { border: 1px solid var(--foreground-muted); border-radius: 8px; background: var(--background-elevated); color: var(--foreground-base); padding: 16px 20px; }
+    dialog::backdrop { background: rgba(0,0,0,.35); }
+    .confirm-dialog { width: min(440px, calc(100vw - 32px)); }
+    .confirm-dialog p { margin: 0 0 4px; }
+    .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+    .help-dialog { width: min(560px, calc(100vw - 32px)); }
+    .help-dialog h2 { margin: 0 0 12px; font-size: 16px; }
+    .help-dialog h3 { margin: 14px 0 4px; font-size: 14px; }
+    .help-dialog dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+    .help-dialog dt { font-family: var(--font-mono); font-size: 12px; }
+    .help-dialog dd { margin: 0; }
+    .status-message { position: fixed; bottom: 20px; right: 20px; z-index: 1000; max-width: min(480px, calc(100vw - 40px));
+      padding: 12px 20px; border-radius: 4px; white-space: pre-wrap; pointer-events: none;
+      background: var(--foreground-base); color: var(--background-elevated); opacity: 0; transition: opacity .3s; }
+    .status-message.show { opacity: 1; }
+    .status-message.warning { background: var(--background-warning); color: var(--foreground-base); border: 1px solid var(--warning); }
+
+    @media (max-width: 900px) {
+      .app { height: auto; min-height: 100vh; padding: 12px 16px; }
+      .work { flex-direction: column; }
+      .side { flex: none; overflow: visible; }
+      .canvas { min-height: 420px; }
+    }
+    @media print {
+      .titlebar, .side, .panel-head, .status-message { display: none; }
+      .app { height: auto; padding: 0; }
+      .panel { border: 0; padding: 0; }
+      .canvas { overflow: visible; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="titlebar">
+      <h1 class="app-title"><span class="mark" aria-hidden="true"></span>HFA FETA</h1>
+      <div class="toolbar" role="toolbar" aria-label="Application commands">
+        <button type="button" class="action-btn" data-action="newAnalysis" title="Replace the analysis with a small example that shows the whole structure">New</button>
+        <button type="button" class="action-btn" data-action="importState" title="Open an analysis (JSON file, Ctrl/⌘+O)">Open…</button>
+        <button type="button" class="action-btn" data-action="exportState" title="Save the analysis as a JSON file (Ctrl/⌘+S)">Save</button>
+        <button type="button" class="action-btn" data-action="undo" title="Undo the last change (Ctrl/⌘+Z)">Undo</button>
+        <button type="button" class="action-btn" data-action="toggleHelp" title="Show keys and symbols (?)" aria-label="Show keys and symbols" aria-haspopup="dialog">?</button>
+        <button type="button" class="theme-toggle" data-action="toggleTheme" role="switch" aria-checked="false" aria-label="Dark theme" title="Switch between the light and the dark theme"><span class="knob" aria-hidden="true"><svg class="sun" viewBox="0 0 14 14"><circle cx="7" cy="7" r="3" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M7 .5v2M7 11.5v2M.5 7h2M11.5 7h2M2.4 2.4l1.4 1.4M10.2 10.2l1.4 1.4M2.4 11.6l1.4-1.4M10.2 3.8l1.4-1.4" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg><svg class="moon" viewBox="0 0 14 14"><path d="M11.5 9A5 5 0 0 1 5 2.5a5 5 0 1 0 6.5 6.5z" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg></span></button>
+        <input type="file" id="import-state-file" accept=".json,application/json" hidden />
+      </div>
+    </header>
+
+    <main class="work">
+      <section class="panel diagram-panel" aria-labelledby="diagram-title">
+        <div class="panel-head">
+          <h2 id="diagram-title">Diagram</h2>
+          <button type="button" class="action-btn" data-action="addInput" aria-keyshortcuts="I" title="Add a basic event as an input to the selected gate (I)">Add <span class="ul">I</span>nput</button>
+          <button type="button" class="action-btn" data-action="addGateEvent" aria-keyshortcuts="G" title="Add an intermediate event with a gate as an input (G)">Add <span class="ul">G</span>ate event</button>
+          <button type="button" class="action-btn" data-action="addConsequence" aria-keyshortcuts="Q" title="Add a consequence (Q)">Add Conse<span class="ul">q</span>uence</button>
+          <button type="button" class="action-btn" data-action="toggleGate" aria-keyshortcuts="O" title="Switch the gate of the selected event between AND and OR (O)">AND/<span class="ul">O</span>R</button>
+          <button type="button" class="action-btn" data-action="deleteSelected" aria-keyshortcuts="Delete" title="Delete the selected event and what is under it (Delete)">Delete</button>
+          <div class="view-switch" role="group" aria-label="Orientation (a view setting, not saved in the analysis)">
+            <button type="button" class="action-btn" data-action="orientVertical" aria-pressed="true" title="Causes below the top event, consequences above">Vertical</button>
+            <button type="button" class="action-btn" data-action="orientHorizontal" aria-pressed="false" title="Causes to the left, consequences to the right, as in Bowtie">Horizontal</button>
+          </div>
+        </div>
+        <div class="canvas" id="canvas" tabindex="0" aria-label="Cause-consequence diagram. Arrow keys move, Space selects, Enter edits."></div>
+      </section>
+
+      <aside class="side">
+        <section class="panel" aria-labelledby="props-title">
+          <div class="panel-head"><h2 id="props-title">Event</h2></div>
+          <div id="props"></div>
+        </section>
+        <section class="panel" aria-labelledby="results-title">
+          <div class="panel-head"><h2 id="results-title">Analysis</h2></div>
+          <div id="results" class="results"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <dialog class="confirm-dialog" id="confirm-dialog">
+    <form method="dialog">
+      <p id="confirm-text"></p>
+      <p id="confirm-detail" class="muted small"></p>
+      <div class="confirm-actions">
+        <button type="submit" class="action-btn" value="cancel">Cancel</button>
+        <button type="submit" class="action-btn" value="save" id="confirm-save" hidden>Save first</button>
+        <button type="submit" class="action-btn primary" value="ok" id="confirm-ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="help-dialog" id="help-dialog" aria-labelledby="help-title">
+    <h2 id="help-title">Keys and symbols</h2>
+    <h3>Diagram</h3>
+    <dl>
+      <dt>← ↑ → ↓</dt><dd>Move the indication to the nearest event on screen</dd>
+      <dt>Space / click</dt><dd>Select the indicated event</dd>
+      <dt>Enter / double-click</dt><dd>Edit the text of the selected event</dd>
+      <dt>I, G, Q</dt><dd>Add an input, a gate event or a consequence</dd>
+      <dt>O</dt><dd>Switch the gate between AND and OR</dd>
+      <dt>Delete</dt><dd>Delete the selected event</dd>
+      <dt>Ctrl/⌘+Z</dt><dd>Undo; Ctrl/⌘+Shift+Z or Ctrl+Y redoes</dd>
+      <dt>Ctrl/⌘+O, Ctrl/⌘+S</dt><dd>Open…, Save</dd>
+    </dl>
+    <h3>Symbols (IEC 61025)</h3>
+    <dl>
+      <dt>Rectangle</dt><dd>Intermediate event, with a gate on the input side</dd>
+      <dt>Circle</dt><dd>Basic event</dd>
+      <dt>Diamond</dt><dd>Undeveloped event</dd>
+      <dt>House</dt><dd>Normally occurring condition (on or off), a switch into a gate</dd>
+      <dt>Triangle</dt><dd>Transfer: the logic of another gate event is used here</dd>
+      <dt>Chain, lower left</dt><dd>Linked to a barrier; the fill is the barrier status. Click shows the other occurrences</dd>
+      <dt>Arrows, lower right</dt><dd>Repeated event and the number of occurrences</dd>
+    </dl>
+    <div class="confirm-actions"><button type="button" class="action-btn" data-action="closeHelp">Close</button></div>
+  </dialog>
+
+  <div class="status-message" id="status-message" role="status" aria-live="polite"></div>
+
+  <script src="scripts/feta-app.js"></script>
+</body>
+</html>
