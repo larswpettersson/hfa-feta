@@ -1,0 +1,182 @@
+/*
+  FETA adapter for the shared HFA AI panel (scripts/ai-assist.js, a copy of hfa-ds/scripts/ai-panel/ai-assist.js).
+  The model sees the analysis in its file form (without the format note) and the computed results, and answers with
+  a complete analysis or a patch. Applying goes through FetaEditor.replaceState, so it is checked like an opened file
+  and is one undo step.
+*/
+(function () {
+  "use strict";
+  const editor = window.FetaEditor;
+  if (!editor || !window.HFAAssist) return;
+
+  const SYSTEM_PROMPT = `You are an expert safety analyst working with cause-consequence diagrams (IEC 61508-7) drawn with fault tree symbols (IEC 61025), on the analysis supplied as JSON.
+
+Method:
+1. The top event: one specific, undesired event where control is lost. Check that it is not a cause or a consequence.
+2. The cause side is a fault tree under the top event. Check every gate: AND means that all inputs are needed, OR that any one is enough. Look for missing causes, inputs on the wrong gate, and events that should be developed further (an undeveloped event may hide an important cause).
+3. The consequence side uses the same gates, mirrored: each consequence is a gate whose inputs are the top event and further events. A barrier is not a node of its own: it enters as the event "Barrier X fails" under an AND gate.
+4. Repeated events are one event with one id. Point out where the same failure is written as different events (it would be counted as independent), and where one event is used for two different failures.
+5. House events are conditions that are on or off; check that they are conditions, not failures.
+6. The model is a net, not a chain of events: do not impose an order that the gates do not state. For the systemic view of how control and feedback fail, refer to STPA instead.
+
+Rules:
+- Reference events by their ids (TE, G1, C2, E5). Label anything new as "proposed".
+- Phrase barrier events as "Barrier X fails" (in the language of the analysis, for example "Barriären X fallerar" in Swedish).
+- Never invent probabilities. Propose a probability only with a stated source (for example RARA for human actions, RSSB T270, a data handbook or operating experience) and mark it as an assumption to be checked; otherwise leave the event qualitative.
+- Use the minimal cut sets and probabilities in the context as they are; they are computed by the tool.
+- Prefer Markdown tables, for example Id | Event | Kind | Barrier | Assessment.
+- Be concise and specific; state uncertainty instead of guessing.
+- Answer in the language of the user's question; keep the diagram text in the language it is written in.`;
+
+  const SCHEMA_PROMPT = () => `
+
+Data model (the analysis file without its format note):
+${editor.formatNote.map((l) => "- " + l).join("\n")}
+
+Changing the analysis: unless the user explicitly asks for the complete analysis, do NOT repeat unchanged parts. Return one \`\`\`json block that is a patch:
+{"patch": true,
+ "events": {"E2": {"label": "Barrier X fails", "barrier": {"ref": "B1", "status": "partly"}}, "E9": {"kind": "basic", "label": "Pump stops"}},
+ "set": [{"id": "G1", "gate": "or"}, {"id": "TE", "label": "…"}],
+ "add": [{"to": "G1", "input": {"ref": "E9"}}, {"to": "TE", "input": {"id": "G4", "label": "…", "gate": "and", "inputs": [{"ref": "E10"}]}}],
+ "consequences": [{"id": "C3", "label": "…", "gate": "and", "inputs": [{"ref": "E2"}]}],
+ "remove": ["G2", "E4"]}
+Order: "remove" first (a gate event id removes that event and everything under it; an event id removes every occurrence of it), then "events" (an existing id is merged, only the fields you give change; a new id is added), then "set" (label or gate of the top event, an intermediate event or a consequence), then "add" (an input to the top event, an intermediate event or a consequence; to repeat an existing event, add {"ref": <its id>}), then "consequences" (new consequences at the end). Give new elements ids that are not used yet.
+For a complete analysis give the whole file form without "patch": {"title", "top", "consequences", "events"}.`;
+
+  const QUICK_ACTIONS = [
+    ["Review logic", "Review the gates and the structure: is each gate right (AND or OR), are causes missing, and is the top event a loss of control? Point out problems and propose a patch."],
+    ["Barrier events", "Check every event that stands for a barrier: is it phrased \"Barrier X fails\", is it under an AND gate, is it linked to a barrier with a plausible status? Use a table, then propose corrections as a patch."],
+    ["Repeated events", "Look for the same failure written as different events, and for common causes that should be one repeated event. Explain how it changes the minimal cut sets, and propose a patch."],
+    ["Cut sets", "Explain the minimal cut sets of the top event in plain words: which single events or pairs lead to it, and which barriers matter most?"],
+  ];
+
+  /* ── Context and scope ── */
+  function getContext() {
+    const s = editor.getState();
+    delete s.$comment;
+    const r = editor.evaluate();
+    const result = (x) => ({ probability: x.value ?? null, ...(x.missing?.length ? { missingProbabilities: x.missing } : {}), minimalCutSets: x.cutSets });
+    return { analysis: s, results: { top: result(r.top), consequences: Object.fromEntries(r.consequences.map((c) => [c.id, result(c)])) } };
+  }
+
+  function getScope() {
+    const sel = editor.getSelection();
+    if (!sel) return null;
+    const s = editor.getState();
+    const item = { id: sel.id, kind: sel.kind, label: sel.label };
+    if (s.events[sel.id]) Object.assign(item, s.events[sel.id]);
+    return { label: `${sel.id} ${sel.label}`.trim(), items: [item] };
+  }
+
+  /* ── Patches ── */
+  const isGate = (n) => n && Array.isArray(n.inputs);
+  /** Every gate node (top event, intermediate events, consequences) by id. */
+  function gates(s) {
+    const out = {};
+    const visit = (n) => { if (isGate(n)) { out[n.id] = n; n.inputs.forEach(visit); } };
+    visit(s.top); s.consequences.forEach(visit);
+    return out;
+  }
+
+  function applyPatch(state, patch) {
+    const s = JSON.parse(JSON.stringify(state));
+    delete s.$comment;
+    const stats = { added: 0, changed: 0, removed: 0 };
+    const list = (v) => (Array.isArray(v) ? v : []);
+
+    const gone = new Set(list(patch.remove).map(String));
+    if (gone.has(s.top.id)) throw new Error("The top event cannot be removed.");
+    const prune = (n) => {
+      if (!isGate(n)) return;
+      const before = n.inputs.length;
+      n.inputs = n.inputs.filter((ch) => !(gone.has(ch.ref) || gone.has(ch.id) || gone.has(ch.transfer)));
+      stats.removed += before - n.inputs.length;
+      n.inputs.forEach(prune);
+    };
+    const before = s.consequences.length;
+    s.consequences = s.consequences.filter((c) => !gone.has(c.id));
+    stats.removed += before - s.consequences.length;
+    prune(s.top); s.consequences.forEach(prune);
+    for (const id of gone) delete s.events[id];
+
+    if (patch.events && typeof patch.events === "object") {
+      for (const [id, ev] of Object.entries(patch.events)) {
+        if (!ev || typeof ev !== "object") continue;
+        if (s.events[id]) { Object.assign(s.events[id], ev); stats.changed++; }
+        else { s.events[id] = { kind: "basic", ...ev }; stats.added++; }
+        if (ev.barrier === null) delete s.events[id].barrier;
+      }
+    }
+    for (const x of list(patch.set)) {
+      const g = x && gates(s)[x.id];
+      if (!g) throw new Error(`set: ${x?.id} is not the top event, an intermediate event or a consequence.`);
+      if (x.label != null) g.label = String(x.label);
+      if (x.gate != null) g.gate = String(x.gate).toLowerCase();
+      stats.changed++;
+    }
+    for (const x of list(patch.add)) {
+      const g = x && gates(s)[x.to];
+      if (!g) throw new Error(`add: ${x?.to} is not the top event, an intermediate event or a consequence.`);
+      if (!x.input || typeof x.input !== "object") throw new Error(`add: the input to ${x.to} is missing.`);
+      g.inputs.push(x.input);
+      stats.added++;
+    }
+    for (const c of list(patch.consequences)) {
+      if (!c || typeof c !== "object") continue;
+      const hit = s.consequences.find((y) => y.id === c.id);
+      if (hit) { Object.assign(hit, c); stats.changed++; }
+      else { s.consequences.push({ gate: "and", inputs: [], ...c }); stats.added++; }
+    }
+    // Events no longer referenced anywhere go too, as when the user deletes the last occurrence.
+    const used = new Set();
+    const collect = (n) => { if (n.ref) used.add(n.ref); if (isGate(n)) n.inputs.forEach(collect); };
+    collect(s.top); s.consequences.forEach(collect);
+    for (const id of Object.keys(s.events)) if (!used.has(id)) delete s.events[id];
+    return { state: s, stats };
+  }
+
+  function inspect(obj) {
+    if (obj.patch === true) {
+      const n = (v) => (Array.isArray(v) ? v.length : v && typeof v === "object" ? Object.keys(v).length : 0);
+      const parts = [["events", "events"], ["set", "changed"], ["add", "inputs added"], ["consequences", "consequences"]]
+        .filter(([k]) => n(obj[k])).map(([k, label]) => `${n(obj[k])} ${label}`);
+      if (n(obj.remove)) parts.push(`remove ${obj.remove.join(", ")}`);
+      return { title: `FETA patch · ${parts.join(", ") || "no changes"}`, applyLabel: "Apply to diagram" };
+    }
+    if (obj.top && obj.events) {
+      return { title: `FETA analysis · ${Object.keys(obj.events).length} events, ${(obj.consequences || []).length} consequences`,
+        applyLabel: "Load into diagram", confirm: "Replace the analysis with this one? (Ctrl/⌘+Z undoes it.)" };
+    }
+    return null;
+  }
+
+  function apply(obj) {
+    if (obj.patch === true) {
+      const { state, stats } = applyPatch(editor.getState(), obj);
+      editor.replaceState(state);
+      return `Patch applied: ${stats.added} added, ${stats.changed} changed, ${stats.removed} removed. Ctrl/⌘+Z undoes it.`;
+    }
+    editor.replaceState({ format: "hfa-feta", version: 1, consequences: [], ...obj });
+    return "Analysis loaded. Ctrl/⌘+Z undoes it.";
+  }
+
+  window.FetaAssist = HFAAssist.mount({
+    id: "feta",
+    title: "FETA analysis",
+    subject: "the cause-consequence diagram",
+    content: document.querySelector(".work"),
+    systemPrompt: SYSTEM_PROMPT,
+    schemaPrompt: SCHEMA_PROMPT,
+    contextLabel: "Current analysis (JSON) with the computed results",
+    getContext,
+    getScope,
+    quickActions: QUICK_ACTIONS,
+    inspect,
+    apply,
+    snapshot: () => editor.getState(),
+    restore: (snap) => editor.replaceState(snap),
+    welcome: "Pick a provider in **Settings…**, then use a quick action or ask a question. The analysis and its cut sets are sent with every request; select an event to focus on it.",
+    exportName: "feta-analysis",
+  });
+  Object.assign(window.FetaAssist, { applyPatch });
+})();

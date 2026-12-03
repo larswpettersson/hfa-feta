@@ -31,13 +31,15 @@ The AI support in the tools is optional. With a local model (Ollama, LM Studio, 
 - **Barrier links:** an event can link to a barrier in the shared library (`barrier.ref`) and is filled with the barrier's status colour (implemented, partly, not implemented, unknown), with a letter so colour is never the only cue. A click on the link shows the occurrences; right-click gives *Show links*.
 - **Repeated events** are one event with one id; a new text applies everywhere, with a warning, and calculations never treat them as independent.
 - **Analysis:** minimal cut sets of the top event, and exact probabilities of the top event and each consequence when every basic and undeveloped event has a probability (otherwise the analysis is qualitative).
+- **AI panel:** the shared HFA AI panel (*FETA analysis*), with the analysis, its cut sets and the selected event as context, and proposals applied as one undoable step. Event and Results are in a middle column, as the tables in STPA and HTA.
 - **Files:** *New*, *Open…* and *Save* with a JSON file that starts with a `$comment` describing the format. Undo and redo (100 steps), keyboard navigation (arrows, Space, Enter) and a light and dark theme, as in the other HFA tools.
 
-Planned: export to Open-PSA MEF and Mermaid, the AI panel, the barrier library and HFA Hub (STPA unsafe control actions as events, RARA probabilities from HTA), and the Penpot library *HFA Feta*.
+Planned: export to Open-PSA MEF and Mermaid, drag bars between the columns, the barrier library and HFA Hub (STPA unsafe control actions as events, RARA probabilities from HTA), and the Penpot library *HFA Feta*.
 
 ## Files
 
 - [`FETA.html`](FETA.html) — the tool; [`scripts/feta-app.js`](scripts/feta-app.js) — its logic
+- [`scripts/feta-ai.js`](scripts/feta-ai.js) — the AI panel's configuration; [`scripts/ai-assist.js`](scripts/ai-assist.js) — a copy of the shared panel from hfa-ds (`npm run sync:ai-panel` there; never edited here)
 - [`FETA_offline.html`](FETA_offline.html) — one-file version for air-gapped use, built with `node scripts/build/inline-offline.mjs FETA.html FETA_offline.html` in hfa-ds
 - [`data/example.feta.json`](data/example.feta.json) — the example that *New* shows
 - [`docs/kravunderlag.md`](docs/kravunderlag.md) — summary and requirements

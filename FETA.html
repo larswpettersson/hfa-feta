@@ -30,6 +30,15 @@
       --background-error: #D79A96;
       --font-sans: "Open Sans", Arial, sans-serif; /* font.family.base */
       --font-mono: ui-monospace, Consolas, "Courier New", monospace; /* font.family.mono */
+      /* The names the shared AI panel (ai-assist.js) uses, mapped to the tokens. */
+      --color-background-base: var(--background-base);
+      --color-background-elevated: var(--background-elevated);
+      --color-background-sunken: var(--background-sunken);
+      --color-background-warning: var(--background-warning);
+      --color-foreground: var(--foreground-base);
+      --color-foreground-muted: var(--foreground-muted);
+      --color-foreground-subtle: var(--foreground-subtle);
+      --color-brand-primary: var(--brand-primary);
     }
     :root[data-theme="dark"] {
       --background-base: #272C34;
@@ -53,6 +62,8 @@
 
     * { box-sizing: border-box; }
     html, body { height: 100%; }
+    /* The AI panel (ai-assist.js) is a card under the title bar with the .app padding as its gutters. */
+    body { --ai-right: 24px; --ai-bottom: 24px; }
     body { margin: 0; font-family: var(--font-sans); font-size: 14px; line-height: 1.5; color: var(--foreground-base); background: var(--background-base); }
     button, input, select, textarea { font: inherit; color: inherit; }
     .app { display: flex; flex-direction: column; height: 100vh; padding: 16px 24px 24px; gap: 16px; }
@@ -85,7 +96,14 @@
     .panel-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: none; }
     .panel-head h2 { margin: 0 8px 0 0; font-size: 16px; font-weight: 700; }
     .diagram-panel { flex: 1 1 auto; min-width: 0; }
-    .side { flex: 0 0 320px; display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; }
+    /* The middle column (as the tables in STPA and HTA): the views Event and Results, which open and close with ▾ (4.12). */
+    .side { flex: 0 0 300px; display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; }
+    .view-toggle { display: flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; font: inherit; font-weight: 700; cursor: pointer; }
+    .view-toggle .chev { display: inline-block; width: 12px; transition: transform .15s; }
+    .view-toggle[aria-expanded="false"] .chev { transform: rotate(-90deg); }
+    .view-toggle:focus-visible { outline: 2px solid var(--foreground-muted); outline-offset: 2px; border-radius: 2px; }
+    .panel.is-collapsed { gap: 0; }
+    .panel.is-collapsed .view-body { display: none; }
     .canvas { position: relative; flex: 1 1 auto; overflow: auto; background: var(--background-base); border-radius: 4px; outline: none; }
     .canvas:focus-visible { box-shadow: 0 0 0 2px var(--foreground-muted); }
     .view-switch { margin-left: auto; display: flex; gap: 0; }
@@ -148,6 +166,7 @@
     dialog { border: 1px solid var(--foreground-muted); border-radius: 8px; background: var(--background-elevated); color: var(--foreground-base); padding: 16px 20px; }
     dialog::backdrop { background: rgba(0,0,0,.35); }
     .confirm-dialog { width: min(440px, calc(100vw - 32px)); }
+    .confirm-dialog h2 { margin: 0 0 8px; font-size: 16px; }
     .confirm-dialog p { margin: 0 0 4px; }
     .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
     .help-dialog { width: min(560px, calc(100vw - 32px)); }
@@ -209,29 +228,17 @@
       </section>
 
       <aside class="side">
-        <section class="panel" aria-labelledby="props-title">
-          <div class="panel-head"><h2 id="props-title">Event</h2></div>
-          <div id="props"></div>
+        <section class="panel view" data-view="event">
+          <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="props"><span class="chev" aria-hidden="true">▾</span>Event</button></h2></div>
+          <div id="props" class="view-body"></div>
         </section>
-        <section class="panel" aria-labelledby="results-title">
-          <div class="panel-head"><h2 id="results-title">Analysis</h2></div>
-          <div id="results" class="results"></div>
+        <section class="panel view" data-view="results">
+          <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="results"><span class="chev" aria-hidden="true">▾</span>Results</button></h2></div>
+          <div id="results" class="results view-body"></div>
         </section>
       </aside>
     </main>
   </div>
-
-  <dialog class="confirm-dialog" id="confirm-dialog">
-    <form method="dialog">
-      <p id="confirm-text"></p>
-      <p id="confirm-detail" class="muted small"></p>
-      <div class="confirm-actions">
-        <button type="submit" class="action-btn" value="cancel">Cancel</button>
-        <button type="submit" class="action-btn" value="save" id="confirm-save" hidden>Save first</button>
-        <button type="submit" class="action-btn primary" value="ok" id="confirm-ok">OK</button>
-      </div>
-    </form>
-  </dialog>
 
   <dialog class="help-dialog" id="help-dialog" aria-labelledby="help-title">
     <h2 id="help-title">Keys and symbols</h2>
@@ -262,5 +269,7 @@
   <div class="status-message" id="status-message" role="status" aria-live="polite"></div>
 
   <script src="scripts/feta-app.js"></script>
+  <script src="scripts/ai-assist.js"></script>
+  <script src="scripts/feta-ai.js"></script>
 </body>
 </html>
