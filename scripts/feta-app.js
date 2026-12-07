@@ -19,7 +19,7 @@
   const STATUSES = ["implemented", "partly", "not-implemented", "unknown"];
   const STATUS_TEXT = { implemented: "implemented", partly: "partly implemented", "not-implemented": "not implemented", unknown: "unknown" };
   const STATUS_LETTER = { implemented: "I", partly: "P", "not-implemented": "N", unknown: "?" };
-  const STORE = { analysis: "hfa-feta:analysis", theme: "hfa-feta:theme", orientation: "hfa-feta:orientation" };
+  const STORE = { analysis: "hfa-feta:analysis", theme: "hfa-feta:theme", orientation: "hfa-feta:orientation", views: "hfa-feta:views" };
 
   /** Design principle 4.15: the file describes its own format. Save writes it first in every file. */
   const formatNote = [
@@ -565,15 +565,30 @@
   }
 
   const actions = {
+    /** New (4.3): asks, replaces the analysis with the example and clears the AI conversation; Ctrl/⌘+Z undoes it. */
     newAnalysis: async () => {
-      const unsaved = hasUnsavedChanges();
-      const answer = await confirmDialog("Replace the analysis with a small example?", unsaved ? "The analysis has changes that are not saved. Choose Save first to keep them in a file. Ctrl/⌘+Z undoes New." : "Ctrl/⌘+Z undoes New.", unsaved, "New");
-      if (answer === "save") actions.exportState();
-      if (answer !== "ok" && answer !== "save") return;
+      if (hasUnsavedChanges()) {
+        if (!(await askAboutUnsaved("New replaces the analysis with a small example."))) return;
+      } else {
+        const answer = await choose({
+          title: "New analysis",
+          message: "Replace the analysis with a small example that shows the whole structure? Ctrl/⌘+Z undoes it.",
+          buttons: [["cancel", "Cancel"], ["new", "New"]],
+        });
+        if (answer !== "new") return;
+      }
       selectedKey = indicatedKey = null;
-      commit((m) => { Object.keys(m).forEach((k) => delete m[k]); Object.assign(m, example()); }, "New analysis. Ctrl/⌘+Z undoes it.");
+      commit((m) => { Object.keys(m).forEach((k) => delete m[k]); Object.assign(m, example()); });
+      savedText = serialize(model); persist();
+      window.FetaAssist?.clear?.();
+      status("New analysis: a small example. Ctrl/⌘+Z undoes it.");
     },
-    importState: () => $("#import-state-file").click(),
+    /** Open… (4.4) asks first when there are unsaved changes. */
+    importState: async () => {
+      if (hasUnsavedChanges() && !(await askAboutUnsaved("Opening a file replaces the analysis."))) return;
+      $("#import-state-file").click();
+    },
+    toggleView: (btn) => setViewOpen(btn.closest(".view"), btn.getAttribute("aria-expanded") !== "true"),
     exportState: () => {
       const text = serialize(model);
       const blob = new Blob([text], { type: "application/json" });
@@ -635,16 +650,53 @@
     if (selectedKey) scrollToKey(selectedKey);
   }
 
-  function confirmDialog(text, detail, offerSave, okText) {
-    const d = $("#confirm-dialog");
-    $("#confirm-text").textContent = text;
-    $("#confirm-detail").textContent = detail || "";
-    $("#confirm-save").hidden = !offerSave;
-    $("#confirm-ok").textContent = okText || "OK";
-    d.returnValue = "cancel";
-    d.showModal();
-    $("#confirm-ok").focus();
-    return new Promise((resolve) => d.addEventListener("close", () => resolve(d.returnValue), { once: true }));
+  /** A small modal with the given buttons, as in the other tools; resolves to the value of the button pressed ("" on Esc). */
+  function choose({ title, message, buttons }) {
+    return new Promise((resolve) => {
+      const dlg = document.createElement("dialog");
+      dlg.className = "confirm-dialog";
+      const h = document.createElement("h2");
+      h.textContent = title;
+      const p = document.createElement("p");
+      p.textContent = message;
+      const row = document.createElement("div");
+      row.className = "confirm-actions";
+      buttons.forEach(([value, label]) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "action-btn";
+        b.value = value;
+        b.textContent = label;
+        b.addEventListener("click", () => dlg.close(value));
+        row.appendChild(b);
+      });
+      dlg.append(h, p, row);
+      dlg.addEventListener("keydown", (e) => e.stopPropagation());
+      dlg.addEventListener("click", (e) => e.stopPropagation());
+      dlg.addEventListener("close", () => { resolve(dlg.returnValue || ""); dlg.remove(); });
+      document.body.appendChild(dlg);
+      dlg.showModal();
+      row.lastElementChild?.focus();
+    });
+  }
+
+  /** Unsaved changes: Save (then go on), Don't save (go on) or Cancel. Resolves true to go on. */
+  async function askAboutUnsaved(what) {
+    const answer = await choose({
+      title: "Unsaved changes",
+      message: `The analysis has changes that are not saved. ${what}`,
+      buttons: [["cancel", "Cancel"], ["discard", "Don't save"], ["save", "Save"]],
+    });
+    if (answer === "save") actions.exportState();
+    return answer === "save" || answer === "discard";
+  }
+
+  /** The views Event and Results open and close with ▾ (4.12); the choice is remembered. */
+  function setViewOpen(view, open) {
+    view.classList.toggle("is-collapsed", !open);
+    view.querySelector(".view-toggle").setAttribute("aria-expanded", String(open));
+    const closed = [...document.querySelectorAll(".view.is-collapsed")].map((v) => v.dataset.view);
+    store.set(STORE.views, JSON.stringify(closed));
   }
 
   async function openFile(file) {
@@ -652,11 +704,6 @@
     try { obj = JSON.parse(await file.text()); } catch (_) { return status("The file is not valid JSON.", "warning"); }
     const { errors, warnings } = validate(obj);
     if (errors.length) return status("The file cannot be opened:\n" + errors.slice(0, 5).join("\n"), "warning");
-    if (hasUnsavedChanges()) {
-      const a = await confirmDialog(`Open ${file.name}?`, "The analysis that is open has changes that are not saved.", true, "Open");
-      if (a === "save") actions.exportState();
-      if (a !== "ok" && a !== "save") return;
-    }
     model = normalise(obj);
     savedText = serialize(model);
     history = []; future = []; // Open… starts a new history (4.14)
@@ -800,7 +847,7 @@
     if (go) { closeMenus(); select(go.dataset.go); scrollToKey(go.dataset.go, true); return; }
     if (!e.target.closest(".popover, .context-menu")) closeMenus();
     const b = e.target.closest("[data-action]");
-    if (b && actions[b.dataset.action]) actions[b.dataset.action]();
+    if (b && actions[b.dataset.action]) actions[b.dataset.action](b);
   });
   $("#import-state-file").addEventListener("change", (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) openFile(f); });
 
@@ -838,6 +885,7 @@
   function start() {
     setTheme(store.get(STORE.theme) === "dark" ? "dark" : "light");
     orientation = store.get(STORE.orientation) === "horizontal" ? "horizontal" : "vertical";
+    try { for (const v of JSON.parse(store.get(STORE.views) || "[]")) { const el = document.querySelector(`.view[data-view="${v}"]`); if (el) setViewOpen(el, false); } } catch (_) { /* nothing stored */ }
     let restored = null;
     try {
       const s = JSON.parse(store.get(STORE.analysis) || "null");
@@ -858,6 +906,13 @@
     },
     hasUnsavedChanges,
     validate,
+    /** The selected event, for the AI panel's scope. */
+    getSelection: () => {
+      const hit = selectedKey && findKey(model, selectedKey);
+      if (!hit) return null;
+      const n = hit.node;
+      return { key: selectedKey, id: isRef(n) ? n.ref : isTransfer(n) ? n.transfer : n.id, kind: isRef(n) ? model.events[n.ref].kind : isTransfer(n) ? "transfer" : selectedKey === "t" ? "top" : /^c\d+$/.test(selectedKey) ? "consequence" : "intermediate", label: nodeLabel(model, n) };
+    },
     evaluate: () => {
       const ex = expressions(model);
       return {
