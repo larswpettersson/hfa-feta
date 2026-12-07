@@ -268,6 +268,7 @@
   // ---------------------------------------------------------------- layout
 
   const NODE_W = 168, NODE_H = 72, GATE = 30, GAP = 10, MARGIN = 48;
+  const HALO = 10; // room around each box inside its foreignObject, so the indication and selection shadows are not clipped
   const DIMS = {
     vertical: { L: 160, slot: NODE_W + 24, ext: NODE_H / 2, rot: 0 },
     horizontal: { L: 280, slot: NODE_H + 32, ext: NODE_W / 2, rot: 90 },
@@ -354,6 +355,7 @@
   let savedText;
   let history = [], future = [];
   let selectedKey = null, indicatedKey = null;
+  let anchorKey = null; // where the next arrow starts when the mouse has left the events (5.3)
   let orientation = "vertical";
   let lastLayout = null;
   const $ = (s) => document.querySelector(s);
@@ -447,7 +449,7 @@
       if (isRef(node) && occ[node.ref] > 1) corners.push(`<span class="corner repeat" title="Repeated event: ${occ[node.ref]} occurrences">${ICON_REPEAT}${occ[node.ref]}</span>`);
       const sel = n.key === selectedKey ? " is-selected" : "";
       const ind = n.key === indicatedKey ? " is-indicated" : "";
-      parts.push(`<foreignObject class="node${sel}${ind}" data-key="${n.key}" x="${n.x - NODE_W / 2}" y="${n.y - NODE_H / 2}" width="${NODE_W}" height="${NODE_H}">`
+      parts.push(`<foreignObject class="node${sel}${ind}" data-key="${n.key}" x="${n.x - NODE_W / 2 - HALO}" y="${n.y - NODE_H / 2 - HALO}" width="${NODE_W + 2 * HALO}" height="${NODE_H + 2 * HALO}">`
         + `<div xmlns="http://www.w3.org/1999/xhtml" class="${cls.join(" ")}" title="${esc(nodeLabel(model, node))}"><span class="label">${esc(nodeLabel(model, node)) || "&#160;"}</span>${corners.join("")}</div></foreignObject>`);
     }
     parts.push("</svg>");
@@ -577,7 +579,7 @@
         });
         if (answer !== "new") return;
       }
-      selectedKey = indicatedKey = null;
+      selectedKey = indicatedKey = anchorKey = null;
       commit((m) => { Object.keys(m).forEach((k) => delete m[k]); Object.assign(m, example()); });
       savedText = serialize(model); persist();
       window.FetaAssist?.clear?.();
@@ -636,7 +638,7 @@
         const h = findKey(m, key);
         if (/^c\d+$/.test(key)) m.consequences.splice(h.index, 1); else h.parent.inputs.splice(h.index, 1);
       }, "Deleted. Ctrl/⌘+Z undoes it.");
-      selectedKey = null; indicatedKey = null; render();
+      selectedKey = null; indicatedKey = null; anchorKey = null; render();
     },
   };
 
@@ -707,7 +709,7 @@
     model = normalise(obj);
     savedText = serialize(model);
     history = []; future = []; // Open… starts a new history (4.14)
-    selectedKey = indicatedKey = null;
+    selectedKey = indicatedKey = anchorKey = null;
     persist(); render();
     status(warnings.length ? warnings.join("\n") : `Opened ${file.name}`, warnings.length ? "warning" : undefined);
   }
@@ -720,7 +722,7 @@
     el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     if (flash) { el.classList.remove("is-hit"); void el.getBoundingClientRect(); el.classList.add("is-hit"); }
   }
-  /** Select without redrawing the diagram, so a double-click lands on the same element. */
+  /** Select without redrawing the diagram. */
   function select(key) {
     selectedKey = key;
     indicate(key);
@@ -732,6 +734,7 @@
   function indicate(key) {
     if (indicatedKey === key) return;
     indicatedKey = key;
+    if (key) anchorKey = key;
     canvas.querySelectorAll(".node.is-indicated").forEach((e) => e.classList.remove("is-indicated"));
     if (key) canvas.querySelector(`.node[data-key="${key}"]`)?.classList.add("is-indicated");
   }
@@ -739,8 +742,9 @@
   /** Design principle 5.2: the arrows follow the screen. Same row or column first, then nearest; stay at the edge. */
   function move(dx, dy) {
     const nodes = lastLayout.nodes;
-    const from = nodes.find((n) => n.key === (indicatedKey || selectedKey)) || nodes.find((n) => n.key === "t");
-    if (!indicatedKey && !selectedKey) { indicate(from.key); scrollToKey(from.key); return; }
+    const start = indicatedKey || anchorKey || selectedKey;
+    const from = nodes.find((n) => n.key === start) || nodes.find((n) => n.key === "t");
+    if (!start || from.key !== start) { indicate(from.key); scrollToKey(from.key); return; }
     const cand = nodes.filter((n) => n !== from && ((n.x - from.x) * dx + (n.y - from.y) * dy) > 1);
     const ahead = (n) => Math.abs(dx ? n.x - from.x : n.y - from.y);
     const side = (n) => Math.abs(dx ? n.y - from.y : n.x - from.x);
@@ -765,10 +769,12 @@
     Object.assign(ta.style, { left: n.x - NODE_W / 2 + "px", top: n.y - NODE_H / 2 + "px", width: NODE_W + "px", height: NODE_H + "px" });
     canvas.appendChild(ta);
     editing = { key, ta };
+    canvas.querySelector(`.node[data-key="${key}"]`)?.classList.add("is-editing");
     ta.focus(); ta.select();
     ta.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); closeEditor(true); }
-      else if (e.key === "Escape") { e.preventDefault(); closeEditor(false); }
+      // 5.11: Enter (or Ctrl/⌘+Enter) confirms and selects; Esc cancels and leaves the indication, not the selection.
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); closeEditor(true); select(key); }
+      else if (e.key === "Escape") { e.preventDefault(); closeEditor(false); clearSelection(); indicate(key); }
       e.stopPropagation();
     });
     ta.addEventListener("blur", () => closeEditor(true));
@@ -779,8 +785,16 @@
     editing = null;
     const value = ta.value;
     ta.remove();
+    canvas.querySelector(`.node[data-key="${key}"]`)?.classList.remove("is-editing");
     if (apply) setLabel(key, value);
     canvas.focus({ preventScroll: true });
+  }
+
+  function clearSelection() {
+    if (!selectedKey) return;
+    selectedKey = null;
+    canvas.querySelectorAll(".node.is-selected").forEach((e) => e.classList.remove("is-selected"));
+    renderProps();
   }
 
   function closeMenus() { document.querySelectorAll(".popover, .context-menu").forEach((e) => e.remove()); }
@@ -817,7 +831,6 @@
     menu.setAttribute("role", "menu");
     const items = [];
     if (ev?.barrier) items.push(["Show links", () => showLinks(ev.barrier.ref, key, x, y)]);
-    if (!isTransfer(hit.node)) items.push(["Edit text", () => editNode(key)]);
     if (isGateNode(hit.node)) items.push(["Add input", () => actions.addInput()], ["Switch AND/OR", () => actions.toggleGate()]);
     if (key !== "t") items.push(["Delete", () => actions.deleteSelected()]);
     menu.innerHTML = items.map(([t], i) => `<button type="button" role="menuitem" data-item="${i}">${t}</button>`).join("");
@@ -825,15 +838,19 @@
     placeMenu(menu, x, y);
   }
 
-  canvas.addEventListener("click", (e) => {
-    const link = e.target.closest(".link");
-    const node = e.target.closest(".node");
-    if (node) select(node.dataset.key);
-    if (link) { e.stopPropagation(); showLinks(link.dataset.link, node.dataset.key, e.clientX, e.clientY); return; }
-    if (!node && e.target.closest("svg")) { selectedKey = null; render(); }
-    closeMenus();
+  /* 5.11: a click selects the event (the mouse never starts editing) and takes the keys from other fields, such as the
+     AI question. It is handled on mousedown, so that an edit in progress is confirmed first even though that redraws. */
+  canvas.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || e.target.closest(".node-editor")) return;
+    const key = e.target.closest(".node")?.dataset.key;
+    const link = e.target.closest(".link")?.dataset.link;
+    if (editing) closeEditor(true);
+    if (!key) { if (e.target.closest("svg")) clearSelection(); return; }
+    select(key); // the default action focuses the canvas, which takes the keys from other fields
+    if (link) showLinks(link, key, e.clientX, e.clientY);
+    else closeMenus();
   });
-  canvas.addEventListener("dblclick", (e) => { const node = e.target.closest(".node"); if (node) { select(node.dataset.key); editNode(node.dataset.key); } });
+  canvas.addEventListener("click", (e) => { if (e.target.closest(".link")) e.stopPropagation(); });
   canvas.addEventListener("contextmenu", (e) => {
     const node = e.target.closest(".node");
     if (!node) return;
@@ -841,7 +858,16 @@
     select(node.dataset.key);
     contextMenu(node.dataset.key, e.clientX, e.clientY);
   });
-  canvas.addEventListener("mouseover", (e) => { const node = e.target.closest(".node"); if (node) indicate(node.dataset.key); });
+  /* 5.3: one indication for mouse and keys. Only real mouse movement counts (a scroll under a still pointer does not);
+     leaving the events puts the indication out but keeps where the next arrow starts. */
+  let lastPointer = [NaN, NaN];
+  canvas.addEventListener("mousemove", (e) => {
+    if (e.clientX === lastPointer[0] && e.clientY === lastPointer[1]) return;
+    lastPointer = [e.clientX, e.clientY];
+    const key = e.target.closest(".node")?.dataset.key || null;
+    if (key !== indicatedKey) indicate(key);
+  });
+  canvas.addEventListener("mouseleave", () => { if (indicatedKey) indicate(null); });
   document.addEventListener("click", (e) => {
     const go = e.target.closest("[data-go]");
     if (go) { closeMenus(); select(go.dataset.go); scrollToKey(go.dataset.go, true); return; }
@@ -859,6 +885,8 @@
     if (inField || document.querySelector("dialog[open]")) return; // a field's own undo; dialogs handle their keys
     if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
     if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); return redo(); }
+    const onButton = e.target.closest?.("button"); // Enter presses the focused button
+    if (mod && e.key === "Enter" && !onButton) { e.preventDefault(); if (indicatedKey) select(indicatedKey); return; }
     if (mod || e.altKey) return;
     const menuOpen = document.querySelector(".popover, .context-menu");
     if (menuOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
@@ -870,10 +898,8 @@
     }
     const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     if (arrows[e.key]) { e.preventDefault(); closeMenus(); return move(...arrows[e.key]); }
-    if (e.key === "Escape") { closeMenus(); if (selectedKey) { selectedKey = null; render(); } return; }
-    const onButton = e.target.closest?.("button"); // Space and Enter press the focused button
-    if (e.key === " " && !onButton) { e.preventDefault(); if (indicatedKey) select(indicatedKey); return; }
-    if (e.key === "Enter" && !onButton) { e.preventDefault(); const k = selectedKey || indicatedKey; if (k) { select(k); editNode(k); } return; }
+    if (e.key === "Escape") { if (document.querySelector(".popover, .context-menu")) closeMenus(); else clearSelection(); return; }
+    if ((e.key === "Enter" || e.key === "F2") && !onButton) { e.preventDefault(); const k = indicatedKey || selectedKey; if (k) editNode(k); return; }
     if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); return actions.deleteSelected(); }
     if (e.key === "?") return actions.toggleHelp();
     const keys = { i: "addInput", g: "addGateEvent", q: "addConsequence", o: "toggleGate" };

@@ -28,6 +28,9 @@
       --background-success: #B9EDC4;
       --background-warning: #FAD153;
       --background-error: #D79A96;
+      /* shadow.hovered (indication) and shadow.selected (selection), design principles 5.3 */
+      --shadow-hovered: 4px 4px 4px rgba(13, 17, 23, 0.4);
+      --shadow-selected: 0 0 2px 4px rgba(13, 17, 23, 0.4);
       --font-sans: "Open Sans", Arial, sans-serif; /* font.family.base */
       --font-mono: ui-monospace, Consolas, "Courier New", monospace; /* font.family.mono */
       /* The names the shared AI panel (ai-assist.js) uses, mapped to the tokens. */
@@ -58,6 +61,8 @@
       --background-success: #2B5945;
       --background-warning: #544A06;
       --background-error: #502E24;
+      --shadow-hovered: 4px 4px 4px rgba(250, 251, 252, 0.4);
+      --shadow-selected: 0 0 2px 4px rgba(250, 251, 252, 0.4);
     }
 
     * { box-sizing: border-box; }
@@ -97,7 +102,12 @@
     .panel-head h2 { margin: 0 8px 0 0; font-size: 16px; font-weight: 700; }
     .diagram-panel { flex: 1 1 auto; min-width: 0; }
     /* The middle column (as the tables in STPA and HTA): the views Event and Results, which open and close with ▾ (4.12). */
-    .side { flex: 0 0 300px; display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; }
+    .side { flex: 0 0 300px; display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+    /* Event takes the height it needs (and scrolls if it needs more); Results fills the rest of the column and scrolls inside. */
+    .side .view { flex: 0 1 auto; min-height: 0; }
+    .side .view[data-view="results"] { flex: 1 1 0; }
+    .side .view.is-collapsed { flex: none; }
+    .side .view-body { min-height: 0; overflow: auto; }
     .view-toggle { display: flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; font: inherit; font-weight: 700; cursor: pointer; }
     .view-toggle .chev { display: inline-block; width: 12px; transition: transform .15s; }
     .view-toggle[aria-expanded="false"] .chev { transform: rotate(-90deg); }
@@ -117,7 +127,8 @@
     .gate path { fill: var(--background-elevated); stroke: var(--foreground-base); stroke-width: 1.5; }
     .gate text { font-size: 12px; font-weight: 700; fill: var(--foreground-base); }
     .symbol { fill: var(--background-elevated); stroke: var(--foreground-base); stroke-width: 1.5; }
-    .node-box { width: 100%; height: 100%; position: relative; display: flex; align-items: center; justify-content: center; text-align: center;
+    svg foreignObject.node { pointer-events: none; }
+    .node-box { pointer-events: auto; margin: 10px; width: calc(100% - 20px); height: calc(100% - 20px); position: relative; display: flex; align-items: center; justify-content: center; text-align: center;
       padding: 16px 10px; border: 1.5px solid var(--foreground-base); border-radius: 2px; background: var(--background-elevated); cursor: pointer;
       font-size: 14px; line-height: 1.25; overflow: hidden; overflow-wrap: anywhere; user-select: none; }
     .node-box .label { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
@@ -135,8 +146,11 @@
     .node-box.status-partly { background: var(--background-warning); }
     .node-box.status-not-implemented { background: var(--background-error); }
     .node-box.status-unknown { background: var(--background-sunken); border-style: dashed; }
-    .node.is-indicated .node-box { box-shadow: 0 0 0 3px color-mix(in srgb, var(--foreground-base) 35%, transparent); }
-    .node.is-selected .node-box { box-shadow: 0 0 0 3px var(--brand-primary); }
+    /* Design principles 5.3, as in HTA: the indication (mouse or arrows) has the hovered shadow, the selection the blurred shadow all around. */
+    .node.is-indicated .node-box { box-shadow: var(--shadow-hovered); }
+    .node.is-selected .node-box { box-shadow: var(--shadow-selected); }
+    .node.is-selected.is-indicated .node-box { box-shadow: var(--shadow-selected), var(--shadow-hovered); }
+    .node.is-editing .node-box { box-shadow: none; }
     .node.is-hit .node-box { animation: hit 1s ease-out; }
     @keyframes hit { from { box-shadow: 0 0 0 8px var(--brand-primary); } }
     .node-editor { position: absolute; z-index: 5; resize: none; padding: 8px; border: 2px solid var(--brand-primary); border-radius: 2px; background: var(--background-elevated); font-size: 14px; line-height: 1.25; text-align: center; }
@@ -154,7 +168,7 @@
     .results th, .results td { text-align: left; padding: 2px 4px; border-bottom: 1px solid var(--background-sunken); vertical-align: top; }
     .results th { font-size: 12px; font-weight: 700; color: var(--foreground-muted); }
     .results td.num { text-align: right; font-family: var(--font-mono); font-size: 12px; white-space: nowrap; }
-    .cutsets { margin: 0; padding-left: 20px; }
+    .cutsets { margin: 0; padding-left: 32px; }
     .cutsets li { margin: 0 0 2px; }
     .chip { display: inline-block; padding: 0 4px; border: 1px solid var(--foreground-muted); border-radius: 3px; font-size: 12px; margin: 0 2px 2px 0; }
 
@@ -245,8 +259,9 @@
     <h3>Diagram</h3>
     <dl>
       <dt>← ↑ → ↓</dt><dd>Move the indication to the nearest event on screen</dd>
-      <dt>Space / click</dt><dd>Select the indicated event</dd>
-      <dt>Enter / double-click</dt><dd>Edit the text of the selected event</dd>
+      <dt>Click / Ctrl/⌘+Enter</dt><dd>Select the event (the indicated one with the keys)</dd>
+      <dt>Enter / F2</dt><dd>Edit the text of the indicated or selected event. Enter confirms, Esc cancels</dd>
+      <dt>Esc</dt><dd>Clear the selection</dd>
       <dt>I, G, Q</dt><dd>Add an input, a gate event or a consequence</dd>
       <dt>O</dt><dd>Switch the gate between AND and OR</dd>
       <dt>Delete</dt><dd>Delete the selected event</dd>
