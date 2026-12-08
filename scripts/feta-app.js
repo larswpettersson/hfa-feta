@@ -19,7 +19,7 @@
   const STATUSES = ["implemented", "partly", "not-implemented", "unknown"];
   const STATUS_TEXT = { implemented: "implemented", partly: "partly implemented", "not-implemented": "not implemented", unknown: "unknown" };
   const STATUS_LETTER = { implemented: "I", partly: "P", "not-implemented": "N", unknown: "?" };
-  const STORE = { analysis: "hfa-feta:analysis", theme: "hfa-feta:theme", orientation: "hfa-feta:orientation", views: "hfa-feta:views" };
+  const STORE = { analysis: "hfa-feta:analysis", theme: "hfa-feta:theme", orientation: "hfa-feta:orientation", views: "hfa-feta:views", sideWidth: "hfa-feta:side-width" };
 
   /** Design principle 4.15: the file describes its own format. Save writes it first in every file. */
   const formatNote = [
@@ -492,61 +492,216 @@
     t.addEventListener("change", () => commit((m) => { m.title = t.value; }, "Title changed"));
   }
 
-  function renderProps() {
-    const el = $("#props");
-    const hit = selectedKey && findKey(model, selectedKey);
-    if (!hit) { el.innerHTML = '<p class="muted">Select an event in the diagram to see and change it.</p>'; return; }
-    const node = hit.node;
-    const f = [];
-    const row = (label, id, control) => f.push(`<label for="${id}">${label}</label>${control}`);
-    if (isTransfer(node)) {
-      const opts = intermediates(model).map((g) => `<option value="${esc(g.id)}"${g.id === node.transfer ? " selected" : ""}>${esc(g.id)} ${esc(g.label)}</option>`).join("");
-      row("Transfer to", "f-transfer", `<select id="f-transfer">${opts}</select>`);
-    } else {
-      const label = nodeLabel(model, node);
-      row("Text", "f-label", `<textarea id="f-label" maxlength="${MAX_LABEL}">${esc(label)}</textarea>`);
+  /* ---- The Events table (decision 16, design principle 5.9): one row per event in `events`. The selection is shared
+     with the diagram; the table is one Tab stop with an active cell; Enter/F2 or typing edits it. */
+  const COLS = ["id", "label", "kind", "p", "barrier", "status"];
+  const table = $("#events-table");
+  const tbody = table.querySelector("tbody");
+  let active = { ref: null, col: 1 };
+  let cellEdit = null;
+  /** The key of the first occurrence of an event in the diagram (in drawing order). */
+  const firstKey = (ref) => lastLayout?.nodes.find((n) => isRef(n.node) && n.node.ref === ref)?.key || null;
+  const selectedRef = () => { const h = selectedKey && findKey(model, selectedKey); return h && isRef(h.node) ? h.node.ref : null; };
+  const eventIds = () => Object.keys(model.events).sort((x, y) => x.localeCompare(y, undefined, { numeric: true }));
+
+  function cellText(id, col) {
+    const ev = model.events[id];
+    switch (col) {
+      case "id": return esc(id);
+      case "label": return esc(ev.label) || '<span class="empty">–</span>';
+      case "kind": return ev.kind;
+      case "p": return ev.kind === "house" ? (ev.state ? "yes (on)" : "no (off)") : typeof ev.p === "number" ? String(ev.p) : '<span class="empty">–</span>';
+      case "barrier": return ev.barrier ? esc(ev.barrier.ref) : '<span class="empty">–</span>';
+      case "status": return ev.barrier ? STATUS_TEXT[ev.barrier.status] : '<span class="empty">–</span>';
     }
-    if (isGateNode(node)) {
-      row("Gate", "f-gate", `<select id="f-gate">${GATES.map((g) => `<option value="${g}"${g === node.gate ? " selected" : ""}>${g.toUpperCase()}</option>`).join("")}</select>`);
-      const events = Object.entries(model.events).map(([id, ev]) => `<option value="ref:${esc(id)}">${esc(id)} ${esc(ev.label)}</option>`).join("");
-      const gates = intermediates(model).filter((g) => g !== node).map((g) => `<option value="transfer:${esc(g.id)}">Transfer to ${esc(g.id)} ${esc(g.label)}</option>`).join("");
-      row("Add input", "f-add", `<select id="f-add"><option value="">Existing event or transfer…</option>${events}${gates}</select>`);
-    }
-    if (isRef(node)) {
-      const ev = model.events[node.ref];
-      row("Kind", "f-kind", `<select id="f-kind">${KINDS.map((k) => `<option value="${k}"${k === ev.kind ? " selected" : ""}>${k}</option>`).join("")}</select>`);
-      if (ev.kind === "house") row("Occurs", "f-state", `<select id="f-state"><option value="true"${ev.state ? " selected" : ""}>yes (on)</option><option value="false"${ev.state ? "" : " selected"}>no (off)</option></select>`);
-      else row("Probability", "f-p", `<input id="f-p" type="text" inputmode="decimal" placeholder="e.g. 1e-3" value="${typeof ev.p === "number" ? ev.p : ""}">`);
-      row("Barrier", "f-barrier", `<input id="f-barrier" type="text" placeholder="Id in the barrier library" value="${esc(ev.barrier?.ref || "")}">`);
-      if (ev.barrier) row("Status", "f-status", `<select id="f-status">${STATUSES.map((s) => `<option value="${s}"${s === ev.barrier.status ? " selected" : ""}>${STATUS_TEXT[s]}</option>`).join("")}</select>`);
-      const n = occurrences(model)[node.ref];
-      if (n > 1) f.push(`<p class="wide muted small">Repeated event: ${n} occurrences. A change applies to all of them.</p>`);
-    }
-    el.innerHTML = `<div class="props"><span class="small muted">Id</span><b>${esc(isTransfer(node) ? "→ " + node.transfer : node.ref || node.id)}</b>${f.join("")}</div>`;
-    const on = (id, ev, fn) => { const c = document.getElementById(id); if (c) c.addEventListener(ev, () => fn(c)); };
-    on("f-label", "change", (c) => setLabel(selectedKey, c.value));
-    on("f-gate", "change", (c) => commit((m) => { findKey(m, selectedKey).node.gate = c.value; }, "Gate changed"));
-    on("f-transfer", "change", (c) => commit((m) => { findKey(m, selectedKey).node.transfer = c.value; }, "Transfer changed"));
-    on("f-add", "change", (c) => {
-      const [type, id] = c.value.split(/:(.*)/);
-      commit((m) => { findKey(m, selectedKey).node.inputs.push(type === "ref" ? { ref: id } : { transfer: id }); }, type === "ref" ? `${id} added again; it is the same event` : `Transfer to ${id} added`);
-    });
-    const evOf = (m) => m.events[findKey(m, selectedKey).node.ref];
-    on("f-kind", "change", (c) => commit((m) => { const ev = evOf(m); ev.kind = c.value; if (ev.kind === "house") { ev.state = true; delete ev.p; } else delete ev.state; }, "Kind changed"));
-    on("f-state", "change", (c) => commit((m) => { evOf(m).state = c.value === "true"; }, "Condition changed"));
-    on("f-p", "change", (c) => {
-      const v = c.value.trim().replace(",", ".");
-      if (v === "") return commit((m) => { delete evOf(m).p; }, "Probability removed");
-      const p = Number(v);
-      if (!(p >= 0 && p <= 1)) { status("The probability must be a number between 0 and 1.", "warning"); c.value = evOf(model).p ?? ""; return; }
-      commit((m) => { evOf(m).p = p; }, "Probability changed");
-    });
-    on("f-barrier", "change", (c) => commit((m) => {
-      const ev = evOf(m); const ref = c.value.trim();
-      if (!ref) delete ev.barrier; else ev.barrier = { ref, status: ev.barrier?.status || "unknown" };
-    }, c.value.trim() ? "Linked to barrier " + c.value.trim() : "Barrier link removed"));
-    on("f-status", "change", (c) => commit((m) => { evOf(m).barrier.status = c.value; }, "Status changed"));
   }
+  function renderProps() {
+    if (cellEdit) return; // the table is redrawn when the edit is saved
+    const ids = eventIds();
+    if (!ids.includes(active.ref)) active.ref = selectedRef() || ids[0] || null;
+    const sel = selectedRef();
+    tbody.innerHTML = ids.map((id) => {
+      const ev = model.events[id];
+      return `<tr data-ref="${esc(id)}" aria-selected="${id === sel}"${id === sel ? ' class="is-selected"' : ""}>`
+        + COLS.map((c, i) => `<td data-col="${c}"${c === "p" && ev.kind !== "house" ? ' class="num"' : ""}${id === active.ref && i === active.col ? ' aria-current="true"' : ""} title="${c === "label" ? esc(ev.label) : c === "status" && ev.barrier ? STATUS_TEXT[ev.barrier.status] : ""}">${cellText(id, c)}</td>`).join("")
+        + "</tr>";
+    }).join("");
+    table.hidden = !ids.length;
+    $(".events-empty").hidden = !!ids.length;
+    markActive();
+  }
+  function markActive() {
+    tbody.querySelectorAll(".is-active").forEach((td) => td.classList.remove("is-active"));
+    const td = tbody.querySelector(`tr[data-ref="${active.ref}"] td[data-col="${COLS[active.col]}"]`);
+    if (td) { td.classList.add("is-active"); if (document.activeElement === table) td.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }
+  }
+  /** Shows the diagram's selection in the table without redrawing it. */
+  function syncTable() {
+    const sel = selectedRef();
+    tbody.querySelectorAll("tr").forEach((tr) => {
+      const on = tr.dataset.ref === sel;
+      tr.classList.toggle("is-selected", on);
+      tr.setAttribute("aria-selected", String(on));
+      if (on) tr.scrollIntoView?.({ block: "nearest" });
+    });
+    if (sel) { active.ref = sel; markActive(); }
+  }
+  function selectRow(ref) {
+    active.ref = ref;
+    const key = firstKey(ref);
+    if (key) select(key); else markActive();
+  }
+  function editable(id, col) {
+    const ev = model.events[id];
+    return col !== "id" && (col !== "status" || !!ev.barrier);
+  }
+  function startCellEdit(initial) {
+    const id = active.ref, col = COLS[active.col];
+    if (!id || !model.events[id]) return;
+    if (!editable(id, col)) return status(col === "id" ? "The id cannot be changed." : "Link the event to a barrier first.");
+    const ev = model.events[id];
+    const td = tbody.querySelector(`tr[data-ref="${id}"] td[data-col="${col}"]`);
+    let el;
+    const options = (pairs, value) => pairs.map(([v, t]) => `<option value="${v}"${v === value ? " selected" : ""}>${t}</option>`).join("");
+    if (col === "kind") { el = document.createElement("select"); el.innerHTML = options(KINDS.map((k) => [k, k]), ev.kind); }
+    else if (col === "status") { el = document.createElement("select"); el.innerHTML = options(STATUSES.map((k) => [k, STATUS_TEXT[k]]), ev.barrier.status); }
+    else if (col === "p" && ev.kind === "house") { el = document.createElement("select"); el.innerHTML = options([["true", "yes (on)"], ["false", "no (off)"]], String(!!ev.state)); }
+    else {
+      el = document.createElement("input");
+      el.type = "text";
+      if (col === "label") el.maxLength = MAX_LABEL;
+      if (col === "p") { el.inputMode = "decimal"; el.placeholder = "e.g. 1e-3"; }
+      if (col === "barrier") el.placeholder = "Id in the barrier library";
+      el.value = initial ?? (col === "label" ? ev.label : col === "p" ? (ev.p ?? "") : (ev.barrier?.ref || ""));
+    }
+    el.setAttribute("aria-label", `${td.closest("table").querySelectorAll("th")[active.col].textContent} of ${id}`);
+    td.classList.add("is-editing");
+    td.replaceChildren(el);
+    cellEdit = { id, col, el };
+    el.focus();
+    if (el.select && initial === undefined) el.select();
+    el.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") { e.preventDefault(); endCellEdit(true); }
+      else if (e.key === "Escape") { e.preventDefault(); endCellEdit(false); }
+      else if (e.key === "Tab") {
+        e.preventDefault();
+        if (endCellEdit(true) !== false) moveCell(e.shiftKey ? -1 : 1, 0, true);
+      }
+    });
+    el.addEventListener("blur", () => { if (cellEdit?.el === el) endCellEdit(true, false); });
+  }
+  /** Saves (or cancels) the cell being edited; false if the value was not valid. */
+  function endCellEdit(save, refocus = true) {
+    if (!cellEdit) return;
+    const { id, col, el } = cellEdit;
+    cellEdit = null;
+    const v = el.value;
+    let ok = true;
+    if (save) ok = saveCell(id, col, v);
+    renderProps();
+    if (refocus) table.focus({ preventScroll: true });
+    return ok;
+  }
+  function saveCell(id, col, v) {
+    const evOf = (m) => m.events[id];
+    if (col === "label") {
+      const key = firstKey(id);
+      if (key) setLabel(key, v); else commit((m) => { evOf(m).label = v.trim(); }, "Text changed");
+    } else if (col === "kind") commit((m) => { const ev = evOf(m); ev.kind = v; if (ev.kind === "house") { ev.state = true; delete ev.p; } else delete ev.state; }, "Kind changed");
+    else if (col === "p" && model.events[id].kind === "house") commit((m) => { evOf(m).state = v === "true"; }, "Condition changed");
+    else if (col === "p") {
+      const t = v.trim().replace(",", ".");
+      if (t === "") { commit((m) => { delete evOf(m).p; }, "Probability removed"); return true; }
+      const p = Number(t);
+      if (!(p >= 0 && p <= 1)) { status("The probability must be a number between 0 and 1.", "warning"); return false; }
+      commit((m) => { evOf(m).p = p; }, "Probability changed");
+    } else if (col === "barrier") {
+      const ref = v.trim();
+      commit((m) => { const ev = evOf(m); if (!ref) delete ev.barrier; else ev.barrier = { ref, status: ev.barrier?.status || "unknown" }; }, ref ? "Linked to barrier " + ref : "Barrier link removed");
+    } else if (col === "status") commit((m) => { evOf(m).barrier.status = v; }, "Status changed");
+    return true;
+  }
+  /** Moves the active cell; ↑/↓ to another row selects that event (5.9). With wrap, ←/→ go on to the next row. */
+  function moveCell(dx, dy, wrap) {
+    const ids = eventIds();
+    let r = Math.max(0, ids.indexOf(active.ref)), c = active.col + dx;
+    if (wrap && c >= COLS.length) { c = 1; r++; }
+    if (wrap && c < 1) { c = COLS.length - 1; r--; }
+    r = Math.min(ids.length - 1, Math.max(0, r + dy));
+    c = Math.min(COLS.length - 1, Math.max(0, c));
+    active.col = c;
+    if (ids[r] !== active.ref || ids[r] !== selectedRef()) selectRow(ids[r]); else markActive();
+  }
+  table.addEventListener("mousedown", (e) => {
+    const td = e.target.closest("td");
+    if (!td || td.classList.contains("is-editing")) return;
+    if (cellEdit) endCellEdit(true, false);
+    active.col = COLS.indexOf(td.dataset.col);
+    selectRow(td.parentElement.dataset.ref);
+    e.preventDefault();
+    table.focus({ preventScroll: true });
+  });
+  table.addEventListener("focus", () => { if (!active.ref) renderProps(); markActive(); });
+  table.addEventListener("keydown", (e) => {
+    if (e.target !== table) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    let handled = true;
+    if (arrows[e.key] && !mod && !e.altKey) moveCell(...arrows[e.key]);
+    else if (e.key === "Enter" || e.key === "F2") startCellEdit();
+    else if (e.key === "Escape") {
+      // 5.9: Esc with no edit goes back to the diagram, with the indication on the selected event.
+      canvas.focus({ preventScroll: true });
+      if (selectedKey) { indicate(null); indicate(selectedKey); }
+    } else if (e.key.length === 1 && !mod && !e.altKey && ["label", "p", "barrier"].includes(COLS[active.col]) && !(COLS[active.col] === "p" && model.events[active.ref]?.kind === "house")) startCellEdit(e.key);
+    else if (e.key === "Delete" || e.key === "Backspace") { /* Delete belongs to the diagram, not to a cell */ }
+    else handled = false;
+    if (handled) { e.preventDefault(); e.stopPropagation(); }
+  });
+
+  /** Add existing input… (right click a gate event): an existing event (a repeated event) or a transfer to a gate event. */
+  function addExistingInput(key, x, y) {
+    closeMenus();
+    const node = findKey(model, key).node;
+    const pop = document.createElement("div");
+    pop.className = "popover";
+    pop.setAttribute("role", "menu");
+    const events = eventIds().map((id) => `<button type="button" role="menuitem" data-add="ref:${esc(id)}">${esc(id)} ${esc(model.events[id].label)}</button>`);
+    const gates = intermediates(model).filter((g) => g !== node).map((g) => `<button type="button" role="menuitem" data-add="transfer:${esc(g.id)}">Transfer to ${esc(g.id)} ${esc(g.label)}</button>`);
+    pop.innerHTML = `<h3>Add an existing event or a transfer to ${esc(node.id)}</h3>` + events.concat(gates).join("");
+    pop.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-add]"); if (!b) return;
+      closeMenus();
+      const [type, id] = b.dataset.add.split(/:(.*)/);
+      commit((m) => { findKey(m, key).node.inputs.push(type === "ref" ? { ref: id } : { transfer: id }); }, type === "ref" ? `${id} added again; it is the same event` : `Transfer to ${id} added`);
+    });
+    placeMenu(pop, x, y);
+  }
+
+  /* ---- 4.11 drag bar between the diagram and the middle column: drag, or ←/→ when focused; the width is remembered. */
+  const sideBar = $("#side-resize");
+  const SIDE_MIN = 280;
+  const sideMax = () => Math.max(SIDE_MIN, ($(".work").clientWidth || innerWidth) - 16 - 320);
+  function setSideWidth(w) {
+    const px = Math.round(Math.min(sideMax(), Math.max(SIDE_MIN, w)));
+    document.body.style.setProperty("--side-w", px + "px");
+    sideBar.setAttribute("aria-valuenow", String(px));
+    sideBar.setAttribute("aria-valuemin", String(SIDE_MIN));
+    return px;
+  }
+  let sideWidth = 452, sideDrag = null;
+  sideBar.addEventListener("pointerdown", (e) => { sideDrag = { x: e.clientX, w: sideWidth }; sideBar.setPointerCapture?.(e.pointerId); sideBar.classList.add("is-pressed"); e.preventDefault(); });
+  sideBar.addEventListener("pointermove", (e) => { if (sideDrag) sideWidth = setSideWidth(sideDrag.w + sideDrag.x - e.clientX); });
+  const endSideDrag = () => { if (!sideDrag) return; sideDrag = null; sideBar.classList.remove("is-pressed"); store.set(STORE.sideWidth, sideWidth); };
+  sideBar.addEventListener("pointerup", endSideDrag);
+  sideBar.addEventListener("pointercancel", endSideDrag);
+  sideBar.addEventListener("keydown", (e) => {
+    const step = { ArrowLeft: 40, ArrowRight: -40 }[e.key];
+    if (step === undefined) return;
+    e.preventDefault(); e.stopPropagation();
+    sideWidth = setSideWidth(sideWidth + step); store.set(STORE.sideWidth, sideWidth);
+  });
 
   // ---------------------------------------------------------------- commands
 
@@ -731,7 +886,7 @@
     selectedKey = key;
     indicate(key);
     mark("is-selected", key);
-    renderProps();
+    syncTable();
     scrollToKey(key);
   }
   /** Puts a state class on one event: its box, its gate and its symbol. */
@@ -803,7 +958,7 @@
     if (!selectedKey) return;
     selectedKey = null;
     mark("is-selected", null);
-    renderProps();
+    syncTable();
   }
 
   function closeMenus() { document.querySelectorAll(".popover, .context-menu").forEach((e) => e.remove()); }
@@ -840,7 +995,7 @@
     menu.setAttribute("role", "menu");
     const items = [];
     if (ev?.barrier) items.push(["Show links", () => showLinks(ev.barrier.ref, key, x, y)]);
-    if (isGateNode(hit.node)) items.push(["Add input", () => actions.addInput()], ["Switch AND/OR", () => actions.toggleGate()]);
+    if (isGateNode(hit.node)) items.push(["Add input", () => actions.addInput()], ["Add existing input…", () => addExistingInput(key, x, y)], ["Switch AND/OR", () => actions.toggleGate()]);
     if (key !== "t") items.push(["Delete", () => actions.deleteSelected()]);
     menu.innerHTML = items.map(([t], i) => `<button type="button" role="menuitem" data-item="${i}">${t}</button>`).join("");
     menu.addEventListener("click", (e) => { const b = e.target.closest("[data-item]"); if (!b) return; closeMenus(); items[+b.dataset.item][1](); });
@@ -891,7 +1046,8 @@
     const inField = e.target.closest?.("input, textarea, select, [contenteditable]");
     if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); return actions.exportState(); }
     if (mod && e.key.toLowerCase() === "o") { e.preventDefault(); return actions.importState(); }
-    if (inField || document.querySelector("dialog[open]")) return; // a field's own undo; dialogs handle their keys
+    if (inField || document.querySelector("dialog[open]")) return;
+    if (e.target.closest?.('[role="separator"]') && e.key.startsWith("Arrow")) return; // the drag bars // a field's own undo; dialogs handle their keys
     if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
     if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); return redo(); }
     const onButton = e.target.closest?.("button"); // Enter presses the focused button
@@ -929,6 +1085,7 @@
     if (restored) { model = normalise(JSON.parse(restored.text)); savedText = restored.saved ?? serialize(model); }
     else { model = normalise(example()); savedText = serialize(model); }
     render();
+    sideWidth = setSideWidth(Number(store.get(STORE.sideWidth)) || 452);
   }
 
   window.FetaEditor = {

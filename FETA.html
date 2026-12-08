@@ -98,14 +98,14 @@
     button.theme-toggle[aria-checked="true"] .knob { left: 22px; }
 
     /* Work area: diagram panel and side panel */
-    .work { display: flex; gap: 16px; flex: 1 1 auto; min-height: 0; }
+    .work { display: flex; gap: 0; flex: 1 1 auto; min-height: 0; }
     .panel { display: flex; flex-direction: column; background: var(--background-elevated); border: 1px solid var(--foreground-muted); border-radius: 8px; padding: 12px 16px 16px; gap: 12px; min-height: 0; }
     .panel-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: none; }
     .panel-head h2 { margin: 0 8px 0 0; font-size: 16px; font-weight: 700; }
     .diagram-panel { flex: 1 1 auto; min-width: 0; }
-    /* The middle column (as the tables in STPA and HTA): the views Event and Results, which open and close with ▾ (4.12). */
-    .side { flex: 0 0 300px; display: flex; flex-direction: column; gap: 16px; min-height: 0; }
-    /* Event takes the height it needs (and scrolls if it needs more); Results fills the rest of the column and scrolls inside. */
+    /* The middle column (as the tables in STPA and HTA): the views Events and Results, which open and close with ▾ (4.12). */
+    .side { flex: 0 0 var(--side-w, 452px); min-width: 0; display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+    /* Events takes the height it needs (and scrolls if it needs more); Results fills the rest of the column and scrolls inside. */
     .side .view { flex: 0 1 auto; min-height: 0; }
     .side .view[data-view="results"] { flex: 1 1 0; }
     .side .view.is-collapsed { flex: none; }
@@ -164,6 +164,25 @@
     @keyframes hit { from { box-shadow: 0 0 0 8px var(--brand-primary); } }
     .node-editor { position: absolute; z-index: 5; resize: none; padding: 8px; border: 2px solid var(--brand-primary); border-radius: 2px; background: var(--background-elevated); font-size: 14px; line-height: 1.25; text-align: center; }
 
+    /* 4.11 drag bar: a 16 px field with a 4 px rounded bar in background.info, 28 px shorter than the field at both ends.
+       One lies between the diagram and the middle column; the AI panel's own (ai-resize) gets the same look here. */
+    .drag-bar, .ai-panel .ai-resize { position: relative; flex: 0 0 16px; width: 16px; cursor: col-resize; touch-action: none; background: none; }
+    .ai-panel .ai-resize { position: absolute; left: -17px; top: 0; bottom: 0; }
+    .drag-bar::after, .ai-panel .ai-resize::after { content: ""; position: absolute; left: 6px; width: 4px; top: 28px; bottom: 28px; border-radius: 2px; background: var(--background-info); }
+    .drag-bar:hover::after, .ai-panel .ai-resize:hover::after, .drag-bar.is-pressed::after { background: var(--foreground-muted); }
+    .drag-bar:focus-visible, .ai-panel .ai-resize:focus-visible { outline: 2px solid var(--foreground-muted); outline-offset: -2px; border-radius: 4px; background: none; }
+
+    /* The Events table (decision 16), as the TTA table in HTA: header cells background.sunken, the selected row background.info. */
+    .events-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; outline: none; }
+    .events-table th { position: sticky; top: 0; z-index: 1; text-align: left; font-weight: 700; padding: 4px 6px; background: var(--background-sunken); border: 1px solid var(--foreground-base); }
+    .events-table td { padding: 4px 6px; border: 1px solid var(--foreground-muted); background: var(--background-elevated); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; height: 28px; cursor: default; }
+    .events-table td.num { text-align: right; font-family: var(--font-mono); }
+    .events-table tr.is-selected td { background: var(--background-info); }
+    .events-table:focus td.is-active, .events-table td.is-editing { outline: 2px solid var(--foreground-base); outline-offset: -2px; }
+    .events-table td.is-editing { padding: 0; }
+    .events-table td input, .events-table td select { width: 100%; height: 26px; border: 0; padding: 2px 4px; font: inherit; background: var(--background-elevated); color: var(--foreground-base); outline: none; }
+    .events-table .empty { color: var(--foreground-muted); }
+
     /* Side panel content */
     .props { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; }
     .props label { font-size: 12px; font-weight: 700; color: var(--foreground-muted); }
@@ -208,6 +227,7 @@
       .app { height: auto; min-height: 100vh; padding: 12px 16px; }
       .work { flex-direction: column; }
       .side { flex: none; overflow: visible; }
+      .drag-bar { display: none; }
       .canvas { min-height: 420px; }
     }
     @media print {
@@ -247,13 +267,21 @@
             <button type="button" class="action-btn" data-action="orientHorizontal" aria-pressed="false" title="Causes to the left, consequences to the right, as in Bowtie">Horizontal</button>
           </div>
         </div>
-        <div class="canvas" id="canvas" tabindex="0" aria-label="Cause-consequence diagram. Arrow keys move, Space selects, Enter edits."></div>
+        <div class="canvas" id="canvas" tabindex="0" aria-label="Cause-consequence diagram. Arrow keys move, Ctrl/⌘+Enter selects, Enter edits."></div>
       </section>
 
-      <aside class="side">
-        <section class="panel view" data-view="event">
-          <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="props"><span class="chev" aria-hidden="true">▾</span>Event</button></h2></div>
-          <div id="props" class="view-body"></div>
+      <div class="drag-bar" id="side-resize" tabindex="0" role="separator" aria-orientation="vertical" aria-controls="side" aria-label="Width of the middle column" title="Drag to resize (arrow keys work too)"></div>
+      <aside class="side" id="side">
+        <section class="panel view" data-view="events">
+          <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="events"><span class="chev" aria-hidden="true">▾</span>Events</button></h2></div>
+          <div id="events" class="view-body">
+            <table class="events-table" id="events-table" tabindex="0" role="grid" aria-label="Events. Arrow keys move between the cells, Enter or F2 edits, Esc goes back to the diagram.">
+              <colgroup><col style="width:32px"><col><col style="width:76px"><col style="width:72px"><col style="width:52px"><col style="width:72px"></colgroup>
+              <thead><tr><th scope="col">Id</th><th scope="col">Text</th><th scope="col">Kind</th><th scope="col">Probability</th><th scope="col">Barrier</th><th scope="col">Status</th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <p class="muted small events-empty" hidden>No basic, undeveloped or house events yet. Add one with I.</p>
+          </div>
         </section>
         <section class="panel view" data-view="results">
           <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="results"><span class="chev" aria-hidden="true">▾</span>Results</button></h2></div>
@@ -274,8 +302,15 @@
       <dt>I, G, Q</dt><dd>Add an input, a gate event or a consequence</dd>
       <dt>O</dt><dd>Switch the gate between AND and OR</dd>
       <dt>Delete</dt><dd>Delete the selected event</dd>
+      <dt>Right click a gate</dt><dd>Add existing input…: a repeated event or a transfer</dd>
       <dt>Ctrl/⌘+Z</dt><dd>Undo; Ctrl/⌘+Shift+Z or Ctrl+Y redoes</dd>
       <dt>Ctrl/⌘+O, Ctrl/⌘+S</dt><dd>Open…, Save</dd>
+    </dl>
+    <h3>Events table</h3>
+    <dl>
+      <dt>← ↑ → ↓</dt><dd>Move between the cells; ↑/↓ selects the event of the row</dd>
+      <dt>Enter / F2 / typing</dt><dd>Edit the cell. Enter saves, Tab saves and moves on, Esc cancels</dd>
+      <dt>Esc</dt><dd>Back to the diagram</dd>
     </dl>
     <h3>Symbols (IEC 61025)</h3>
     <dl>
