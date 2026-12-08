@@ -31,6 +31,7 @@
       /* shadow.hovered (indication) and shadow.selected (selection), design principles 5.3 */
       --shadow-hovered: 4px 4px 4px rgba(13, 17, 23, 0.4);
       --shadow-selected: 0 0 2px 4px rgba(13, 17, 23, 0.4);
+      --shadow-colour: rgba(13, 17, 23, 0.4);
       --font-sans: "Open Sans", Arial, sans-serif; /* font.family.base */
       --font-mono: ui-monospace, Consolas, "Courier New", monospace; /* font.family.mono */
       /* The names the shared AI panel (ai-assist.js) uses, mapped to the tokens. */
@@ -63,6 +64,7 @@
       --background-error: #502E24;
       --shadow-hovered: 4px 4px 4px rgba(250, 251, 252, 0.4);
       --shadow-selected: 0 0 2px 4px rgba(250, 251, 252, 0.4);
+      --shadow-colour: rgba(250, 251, 252, 0.4);
     }
 
     * { box-sizing: border-box; }
@@ -151,6 +153,13 @@
     .node.is-selected .node-box { box-shadow: var(--shadow-selected); }
     .node.is-selected.is-indicated .node-box { box-shadow: var(--shadow-selected), var(--shadow-hovered); }
     .node.is-editing .node-box { box-shadow: none; }
+    /* The gate and the symbol of an event follow its state with the same shadows (as the paths in STPA). */
+    .gate, .symbol { cursor: pointer; }
+    .halo-colour { flood-color: var(--shadow-colour); }
+    .gate.is-indicated path, .symbol.is-indicated > * { filter: drop-shadow(4px 4px 4px var(--shadow-colour)); }
+    .gate.is-selected path, .symbol.is-selected > * { filter: url(#sel-halo); }
+    .gate.is-selected.is-indicated path, .symbol.is-selected.is-indicated > * { filter: url(#sel-halo) drop-shadow(4px 4px 4px var(--shadow-colour)); }
+    .gate.is-editing path, .symbol.is-editing > * { filter: none; }
     .node.is-hit .node-box { animation: hit 1s ease-out; }
     @keyframes hit { from { box-shadow: 0 0 0 8px var(--brand-primary); } }
     .node-editor { position: absolute; z-index: 5; resize: none; padding: 8px; border: 2px solid var(--brand-primary); border-radius: 2px; background: var(--background-elevated); font-size: 14px; line-height: 1.25; text-align: center; }

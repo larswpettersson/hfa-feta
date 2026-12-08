@@ -334,7 +334,7 @@
     }
     for (const n of nodes) {
       const kind = isRef(n.node) ? m.events[n.node.ref]?.kind : isTransfer(n.node) ? "transfer" : null;
-      if (kind) symbols.push({ kind, at: pt(n.b, n.along + d.ext + 12), house: kind === "house" ? m.events[n.node.ref].state : null });
+      if (kind) symbols.push({ key: n.key, kind, at: pt(n.b, n.along + d.ext + 12), house: kind === "house" ? m.events[n.node.ref].state : null });
     }
     // Screen coordinates
     const placed = nodes.map((n) => { const [x, y] = pt(n.b, n.along); return { ...n, x, y }; });
@@ -431,12 +431,16 @@
   function render() {
     const occ = occurrences(model);
     const L = (lastLayout = layout(model, orientation));
-    const parts = [`<svg class="diagram" xmlns="http://www.w3.org/2000/svg" width="${L.width}" height="${L.height}" role="img" aria-label="Cause-consequence diagram">`];
+    // The gate and the symbol of an event share its indication and selection (5.3), as the paths in STPA do.
+    const state = (key) => (key === selectedKey ? " is-selected" : "") + (key === indicatedKey ? " is-indicated" : "");
+    const parts = [`<svg class="diagram" xmlns="http://www.w3.org/2000/svg" width="${L.width}" height="${L.height}" role="img" aria-label="Cause-consequence diagram">`,
+      // shadow.selected for the gates and symbols: a halo spread 4, blur 2 (as #sel-halo in STPA)
+      `<defs><filter id="sel-halo" x="-50%" y="-50%" width="200%" height="200%"><feMorphology in="SourceAlpha" operator="dilate" radius="4" result="spread"/><feGaussianBlur in="spread" stdDeviation="1" result="blur"/><feFlood class="halo-colour" result="colour"/><feComposite in="colour" in2="blur" operator="in" result="halo"/><feMerge><feMergeNode in="halo"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>`];
     for (const w of L.wires) parts.push(`<polyline class="wire" points="${w.map((p) => p.join(",")).join(" ")}"/>`);
-    for (const g of L.gates) parts.push(`<g class="gate" transform="translate(${g.at[0]},${g.at[1]}) rotate(${L.rot})"><title>${g.gate.toUpperCase()} gate</title><path d="${GATE_PATH[g.gate]}"/></g>`);
+    for (const g of L.gates) parts.push(`<g class="gate${state(g.key)}" data-for="${g.key}" transform="translate(${g.at[0]},${g.at[1]}) rotate(${L.rot})"><title>${g.gate.toUpperCase()} gate</title><path d="${GATE_PATH[g.gate]}"/></g>`);
     for (const s of L.symbols) {
       const title = { basic: "Basic event", undeveloped: "Undeveloped event", house: "House event: " + (s.house ? "occurs" : "does not occur"), transfer: "Transfer" }[s.kind];
-      parts.push(`<g class="symbol" transform="translate(${s.at[0]},${s.at[1]}) rotate(${L.rot})"><title>${title}</title>${SYMBOL[s.kind]}${s.kind === "house" && !s.house ? '<path d="M-9 8 L9 -2" />' : ""}</g>`);
+      parts.push(`<g class="symbol${state(s.key)}" data-for="${s.key}" transform="translate(${s.at[0]},${s.at[1]}) rotate(${L.rot})"><title>${title}</title>${SYMBOL[s.kind]}${s.kind === "house" && !s.house ? '<path d="M-9 8 L9 -2" />' : ""}</g>`);
     }
     for (const n of L.nodes) {
       const node = n.node;
@@ -726,17 +730,22 @@
   function select(key) {
     selectedKey = key;
     indicate(key);
-    canvas.querySelectorAll(".node.is-selected").forEach((e) => e.classList.remove("is-selected"));
-    canvas.querySelector(`.node[data-key="${key}"]`)?.classList.add("is-selected");
+    mark("is-selected", key);
     renderProps();
     scrollToKey(key);
   }
+  /** Puts a state class on one event: its box, its gate and its symbol. */
+  function mark(cls, key) {
+    canvas.querySelectorAll("." + cls).forEach((e) => e.classList.remove(cls));
+    if (key) canvas.querySelectorAll(`.node[data-key="${key}"], [data-for="${key}"]`).forEach((e) => e.classList.add(cls));
+  }
+  /** The event under the pointer: its box, or its gate or symbol. */
+  const keyAt = (t) => t.closest?.(".node")?.dataset.key || t.closest?.("[data-for]")?.dataset.for || null;
   function indicate(key) {
     if (indicatedKey === key) return;
     indicatedKey = key;
     if (key) anchorKey = key;
-    canvas.querySelectorAll(".node.is-indicated").forEach((e) => e.classList.remove("is-indicated"));
-    if (key) canvas.querySelector(`.node[data-key="${key}"]`)?.classList.add("is-indicated");
+    mark("is-indicated", key);
   }
 
   /** Design principle 5.2: the arrows follow the screen. Same row or column first, then nearest; stay at the edge. */
@@ -769,7 +778,7 @@
     Object.assign(ta.style, { left: n.x - NODE_W / 2 + "px", top: n.y - NODE_H / 2 + "px", width: NODE_W + "px", height: NODE_H + "px" });
     canvas.appendChild(ta);
     editing = { key, ta };
-    canvas.querySelector(`.node[data-key="${key}"]`)?.classList.add("is-editing");
+    mark("is-editing", key);
     ta.focus(); ta.select();
     ta.addEventListener("keydown", (e) => {
       // 5.11: Enter (or Ctrl/⌘+Enter) confirms and selects; Esc cancels and leaves the indication, not the selection.
@@ -785,7 +794,7 @@
     editing = null;
     const value = ta.value;
     ta.remove();
-    canvas.querySelector(`.node[data-key="${key}"]`)?.classList.remove("is-editing");
+    mark("is-editing", null);
     if (apply) setLabel(key, value);
     canvas.focus({ preventScroll: true });
   }
@@ -793,7 +802,7 @@
   function clearSelection() {
     if (!selectedKey) return;
     selectedKey = null;
-    canvas.querySelectorAll(".node.is-selected").forEach((e) => e.classList.remove("is-selected"));
+    mark("is-selected", null);
     renderProps();
   }
 
@@ -842,7 +851,7 @@
      AI question. It is handled on mousedown, so that an edit in progress is confirmed first even though that redraws. */
   canvas.addEventListener("mousedown", (e) => {
     if (e.button !== 0 || e.target.closest(".node-editor")) return;
-    const key = e.target.closest(".node")?.dataset.key;
+    const key = keyAt(e.target);
     const link = e.target.closest(".link")?.dataset.link;
     if (editing) closeEditor(true);
     if (!key) { if (e.target.closest("svg")) clearSelection(); return; }
@@ -852,11 +861,11 @@
   });
   canvas.addEventListener("click", (e) => { if (e.target.closest(".link")) e.stopPropagation(); });
   canvas.addEventListener("contextmenu", (e) => {
-    const node = e.target.closest(".node");
-    if (!node) return;
+    const key = keyAt(e.target);
+    if (!key) return;
     e.preventDefault();
-    select(node.dataset.key);
-    contextMenu(node.dataset.key, e.clientX, e.clientY);
+    select(key);
+    contextMenu(key, e.clientX, e.clientY);
   });
   /* 5.3: one indication for mouse and keys. Only real mouse movement counts (a scroll under a still pointer does not);
      leaving the events puts the indication out but keeps where the next arrow starts. */
@@ -864,7 +873,7 @@
   canvas.addEventListener("mousemove", (e) => {
     if (e.clientX === lastPointer[0] && e.clientY === lastPointer[1]) return;
     lastPointer = [e.clientX, e.clientY];
-    const key = e.target.closest(".node")?.dataset.key || null;
+    const key = keyAt(e.target);
     if (key !== indicatedKey) indicate(key);
   });
   canvas.addEventListener("mouseleave", () => { if (indicatedKey) indicate(null); });
