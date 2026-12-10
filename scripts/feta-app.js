@@ -267,11 +267,14 @@
 
   // ---------------------------------------------------------------- layout
 
-  const NODE_W = 168, NODE_H = 72, GATE = 30, GAP = 10, MARGIN = 48;
+  // Compact layout (FETA-LAYOUT-1): 16 px between boxes on a level, and between levels only the room the gate and the
+  // wires need (GAP + GATE + 2 × 12 px around the bus), i.e. 64 px.
+  const NODE_W = 168, NODE_H = 72, GATE = 30, GAP = 10, MARGIN = 32;
   const HALO = 10; // room around each box inside its foreignObject, so the indication and selection shadows are not clipped
+  const LEVEL_GAP = GAP + GATE + 24;
   const DIMS = {
-    vertical: { L: 160, slot: NODE_W + 24, ext: NODE_H / 2, rot: 0 },
-    horizontal: { L: 280, slot: NODE_H + 32, ext: NODE_W / 2, rot: 90 },
+    vertical: { L: NODE_H + LEVEL_GAP, slot: NODE_W + 16, ext: NODE_H / 2, rot: 0 },
+    horizontal: { L: NODE_W + LEVEL_GAP, slot: NODE_H + 16, ext: NODE_W / 2, rot: 90 },
   };
 
   function layout(m, orientation) {

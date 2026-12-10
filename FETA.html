@@ -135,7 +135,11 @@
       font-size: 14px; line-height: 1.25; overflow: hidden; overflow-wrap: anywhere; user-select: none; }
     .node-box .label { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
     .node-box.top { border: 3px solid var(--foreground-base); font-weight: 700; }
-    .node-box.consequence { border-radius: 16px; }
+    /* Consequences and leaves (basic, undeveloped and house events) have rounded corners (decision 5); the corners move in from the curve. */
+    .node-box.consequence, .node-box.basic, .node-box.undeveloped, .node-box.house { border-radius: 16px; }
+    .node-box:is(.consequence, .basic, .undeveloped, .house) .id { top: 4px; left: 14px; }
+    .node-box:is(.consequence, .basic, .undeveloped, .house) .link { left: 11px; bottom: 3px; }
+    .node-box:is(.consequence, .basic, .undeveloped, .house) .repeat { right: 14px; bottom: 4px; }
     .node-box.transfer .label::before { content: "→ "; }
     .node-box .corner { position: absolute; font-size: 12px; line-height: 1; color: var(--foreground-muted); display: flex; align-items: center; gap: 2px; }
     .node-box .id { top: 3px; left: 5px; font-weight: 700; }

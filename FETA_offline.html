@@ -135,7 +135,11 @@
       font-size: 14px; line-height: 1.25; overflow: hidden; overflow-wrap: anywhere; user-select: none; }
     .node-box .label { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
     .node-box.top { border: 3px solid var(--foreground-base); font-weight: 700; }
-    .node-box.consequence { border-radius: 16px; }
+    /* Consequences and leaves (basic, undeveloped and house events) have rounded corners (decision 5); the corners move in from the curve. */
+    .node-box.consequence, .node-box.basic, .node-box.undeveloped, .node-box.house { border-radius: 16px; }
+    .node-box:is(.consequence, .basic, .undeveloped, .house) .id { top: 4px; left: 14px; }
+    .node-box:is(.consequence, .basic, .undeveloped, .house) .link { left: 11px; bottom: 3px; }
+    .node-box:is(.consequence, .basic, .undeveloped, .house) .repeat { right: 14px; bottom: 4px; }
     .node-box.transfer .label::before { content: "→ "; }
     .node-box .corner { position: absolute; font-size: 12px; line-height: 1; color: var(--foreground-muted); display: flex; align-items: center; gap: 2px; }
     .node-box .id { top: 3px; left: 5px; font-weight: 700; }
@@ -597,11 +601,14 @@
 
   // ---------------------------------------------------------------- layout
 
-  const NODE_W = 168, NODE_H = 72, GATE = 30, GAP = 10, MARGIN = 48;
+  // Compact layout (FETA-LAYOUT-1): 16 px between boxes on a level, and between levels only the room the gate and the
+  // wires need (GAP + GATE + 2 × 12 px around the bus), i.e. 64 px.
+  const NODE_W = 168, NODE_H = 72, GATE = 30, GAP = 10, MARGIN = 32;
   const HALO = 10; // room around each box inside its foreignObject, so the indication and selection shadows are not clipped
+  const LEVEL_GAP = GAP + GATE + 24;
   const DIMS = {
-    vertical: { L: 160, slot: NODE_W + 24, ext: NODE_H / 2, rot: 0 },
-    horizontal: { L: 280, slot: NODE_H + 32, ext: NODE_W / 2, rot: 90 },
+    vertical: { L: NODE_H + LEVEL_GAP, slot: NODE_W + 16, ext: NODE_H / 2, rot: 0 },
+    horizontal: { L: NODE_W + LEVEL_GAP, slot: NODE_H + 16, ext: NODE_W / 2, rot: 90 },
   };
 
   function layout(m, orientation) {
