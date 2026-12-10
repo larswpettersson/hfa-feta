@@ -14,16 +14,19 @@
 Method:
 1. The top event: one specific, undesired event where control is lost. Check that it is not a cause or a consequence.
 2. The cause side is a fault tree under the top event. Check every gate: AND means that all inputs are needed, OR that any one is enough. Look for missing causes, inputs on the wrong gate, and events that should be developed further (an undeveloped event may hide an important cause).
-3. The consequence side uses the same gates, mirrored: each consequence is a gate whose inputs are the top event and further events. A barrier is never a leaf: a failing barrier is an intermediate event "Barrier X fails" whose inputs are the ways it fails, and it is linked to the barrier library there (barrier: {ref, status}). On the cause side it is a preventive barrier under an AND with the cause it should stop; between the top event and a consequence it is a reactive barrier. The leaves (basic, undeveloped and house events) are causes.
+3. The consequence side uses the same gates, mirrored: each consequence is a gate whose inputs are the top event (or, with "after", the consequence it escalates from) and further events. A failing barrier is marked with barrier: {ref?, status}, on an event (a barrier that is not developed yet) or on an intermediate event "Barrier X fails" whose inputs are the ways it fails. On the cause side it is a preventive barrier, AND-ed with the cause it should stop; between the top event and a consequence it is a reactive barrier. The other leaves are causes.
 4. Repeated events are one event with one id. Point out where the same failure is written as different events (it would be counted as independent), and where one event is used for two different failures.
 5. House events are conditions that are on or off; check that they are conditions, not failures.
 6. The model is a net, not a chain of events: do not impose an order that the gates do not state. For the systemic view of how control and feedback fail, refer to STPA instead.
 
-Structure (always follow it, and especially when you build an analysis from scratch; the tool refuses anything else):
-- The analysis is a cause-consequence tree, shaped as a Bowtie. Only causes and consequences are end points: the leaves (basic, undeveloped and house events) are always causes, and the consequences are outermost on the consequence side.
-- A barrier is never a leaf. A failing barrier is an intermediate event "Barrier X fails" with a gate whose inputs are the ways it fails (causes, or further failing barriers). Link it to the barrier library with barrier: {ref, status}, never a leaf, the top event or a consequence.
-- Preventive barriers are on the cause side: combine each with the cause it is to stop by AND, under the top event. Reactive barriers are between the top event and a consequence: each consequence is an AND of the top event and the reactive barriers that must fail for it to happen.
-- A full new analysis has: a top event; for each threat, its cause(s) AND the failing preventive barrier(s); for each consequence, the failing reactive barrier(s); and for every barrier at least one cause of its failure as a leaf.
+Recommended structure (guidance, not rules: follow it when you build an analysis from scratch, and suggest it, never force it, on the user's own analysis):
+- The analysis is a cause-consequence tree, shaped as a Bowtie, built outward from the top event. Its end points are causes and consequences.
+- A preventive barrier sits on the path from a cause to the top event: "X not stopped" = the cause X AND "Barrier … fails". Under an AND gate it is simply one more input next to the cause.
+- Reactive barriers are between the top event and a consequence: each consequence is an AND of the top event and the reactive barriers that must fail for it to happen. A consequence can escalate into a further one (after).
+- A barrier may be a leaf while the user has not developed it yet; that is allowed. Recommend developing it into the ways it fails (an intermediate event with the barrier marking and an OR gate over its causes), but ask before doing so on the user's analysis.
+- The top event and the consequences are never barriers.
+- A full new analysis has: a top event; for each threat, its cause(s) AND the failing preventive barrier(s); for each consequence, the failing reactive barrier(s); and each barrier developed into at least one cause of its failure.
+- The context has "hints" from the tool where the analysis departs from this structure; use them, and explain them if asked.
 
 Rules:
 - Reference events by their ids (TE, G1, C2, E5). Label anything new as "proposed".
@@ -46,12 +49,12 @@ Changing the analysis: unless the user explicitly asks for the complete analysis
  "add": [{"to": "G1", "input": {"ref": "E9"}}, {"to": "TE", "input": {"id": "G4", "label": "…", "gate": "and", "inputs": [{"ref": "E10"}]}}],
  "consequences": [{"id": "C3", "label": "…", "gate": "and", "inputs": [{"ref": "E2"}]}],
  "remove": ["G2", "E4"]}
-Order: "remove" first (a gate event id removes that event and everything under it; an event id removes every occurrence of it), then "events" (an existing id is merged, only the fields you give change; a new id is added), then "set" (label or gate of the top event, an intermediate event or a consequence; barrier only on an intermediate event, null removes it), then "add" (an input to the top event, an intermediate event or a consequence; to repeat an existing event, add {"ref": <its id>}), then "consequences" (new consequences at the end). Give new elements ids that are not used yet.
+Order: "remove" first (a gate event id removes that event and everything under it; an event id removes every occurrence of it), then "events" (an existing id is merged, only the fields you give change; a new id is added), then "set" (label or gate of the top event, an intermediate event or a consequence, or "after" of a consequence; barrier on an intermediate event, null removes it; a barrier on an event goes in "events"), then "add" (an input to the top event, an intermediate event or a consequence; to repeat an existing event, add {"ref": <its id>}), then "consequences" (new consequences at the end). Give new elements ids that are not used yet.
 For a complete analysis give the whole file form without "patch": {"title", "top", "consequences", "events"}.`;
 
   const QUICK_ACTIONS = [
     ["Review logic", "Review the gates and the structure: is each gate right (AND or OR), are causes missing, and is the top event a loss of control? Point out problems and propose a patch."],
-    ["Barrier events", "Check every intermediate event that stands for a barrier: is it phrased \"Barrier X fails\", are its inputs the ways it fails, is it combined by AND with the cause it should stop, is it linked to a barrier with a plausible status? Point out leaves that are really barriers. Use a table, then propose corrections as a patch."],
+    ["Barrier events", "Check every event marked as a barrier: is it phrased \"Barrier X fails\", is it combined by AND with the cause it should stop (or in the consequence's AND), is it developed into the ways it fails, is it linked to a barrier with a plausible status? Point out events that are really barriers but not marked. Use a table, then propose corrections as a patch; ask before developing a barrier."],
     ["Repeated events", "Look for the same failure written as different events, and for common causes that should be one repeated event. Explain how it changes the minimal cut sets, and propose a patch."],
     ["Cut sets", "Explain the minimal cut sets of the top event in plain words: which single events or pairs lead to it, and which barriers matter most?"],
   ];
@@ -62,7 +65,8 @@ For a complete analysis give the whole file form without "patch": {"title", "top
     delete s.$comment;
     const r = editor.evaluate();
     const result = (x) => ({ probability: x.value ?? null, ...(x.missing?.length ? { missingProbabilities: x.missing } : {}), minimalCutSets: x.cutSets });
-    return { analysis: s, results: { top: result(r.top), consequences: Object.fromEntries(r.consequences.map((c) => [c.id, result(c)])) } };
+    const hints = editor.hints ? editor.hints().map((h) => h.text) : [];
+    return { analysis: s, results: { top: result(r.top), consequences: Object.fromEntries(r.consequences.map((c) => [c.id, result(c)])) }, ...(hints.length ? { hints } : {}) };
   }
 
   function getScope() {
@@ -111,7 +115,7 @@ For a complete analysis give the whole file form without "patch": {"title", "top
         if (!ev || typeof ev !== "object") continue;
         if (s.events[id]) { Object.assign(s.events[id], ev); stats.changed++; }
         else { s.events[id] = { kind: "basic", ...ev }; stats.added++; }
-        if (ev.barrier === null) delete s.events[id].barrier; // a barrier link on a leaf is refused by the check (decision 6)
+        if (ev.barrier === null) delete s.events[id].barrier; // a barrier that is not developed yet (decision 6)
       }
     }
     for (const x of list(patch.set)) {
@@ -120,6 +124,7 @@ For a complete analysis give the whole file form without "patch": {"title", "top
       if (x.label != null) g.label = String(x.label);
       if (x.gate != null) g.gate = String(x.gate).toLowerCase();
       if (x.barrier === null) delete g.barrier; else if (x.barrier) g.barrier = x.barrier;
+      if (x.after === null) delete g.after; else if (x.after) g.after = String(x.after);
       stats.changed++;
     }
     for (const x of list(patch.add)) {
