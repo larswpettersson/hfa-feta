@@ -2600,6 +2600,12 @@ Method:
 5. House events are conditions that are on or off; check that they are conditions, not failures.
 6. The model is a net, not a chain of events: do not impose an order that the gates do not state. For the systemic view of how control and feedback fail, refer to STPA instead.
 
+Structure (always follow it, and especially when you build an analysis from scratch; the tool refuses anything else):
+- The analysis is a cause-consequence tree, shaped as a Bowtie. Only causes and consequences are end points: the leaves (basic, undeveloped and house events) are always causes, and the consequences are outermost on the consequence side.
+- A barrier is never a leaf. A failing barrier is an intermediate event "Barrier X fails" with a gate whose inputs are the ways it fails (causes, or further failing barriers). Link it to the barrier library with barrier: {ref, status}, never a leaf, the top event or a consequence.
+- Preventive barriers are on the cause side: combine each with the cause it is to stop by AND, under the top event. Reactive barriers are between the top event and a consequence: each consequence is an AND of the top event and the reactive barriers that must fail for it to happen.
+- A full new analysis has: a top event; for each threat, its cause(s) AND the failing preventive barrier(s); for each consequence, the failing reactive barrier(s); and for every barrier at least one cause of its failure as a leaf.
+
 Rules:
 - Reference events by their ids (TE, G1, C2, E5). Label anything new as "proposed".
 - Phrase barrier events (intermediate events) as "Barrier X fails" (in the language of the analysis, for example "Barriären X fallerar" in Swedish).
