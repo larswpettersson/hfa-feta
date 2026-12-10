@@ -107,7 +107,8 @@
     .side { flex: 0 0 var(--side-w, 452px); min-width: 0; display: flex; flex-direction: column; gap: 16px; min-height: 0; }
     /* Events takes the height it needs (and scrolls if it needs more); Results fills the rest of the column and scrolls inside. */
     .side .view { flex: 0 1 auto; min-height: 0; }
-    .side .view[data-view="results"] { flex: 1 1 0; }
+    .side .view[data-view="results"] { flex: 1 1 0; min-height: 120px; }
+    .side .view:is([data-view="events"], [data-view="barriers"]):not(.is-collapsed) { max-height: 40%; }
     .side .view.is-collapsed { flex: none; }
     .side .view-body { min-height: 0; overflow: auto; }
     .view-toggle { display: flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; font: inherit; font-weight: 700; cursor: pointer; }
@@ -136,10 +137,10 @@
     .node-box .label { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
     .node-box.top { border: 3px solid var(--foreground-base); font-weight: 700; }
     /* Same shapes as in a bowtie (decision 5): causes (unlinked leaves) and consequences have rounded corners; the top event
-       and the failing barriers (gate events and events linked to a barrier) square ones. The corners move in from the curve. */
-    .node-box.consequence, .node-box:is(.basic, .undeveloped, .house):not([class*="status-"]) { border-radius: 16px; }
-    .node-box:is(.consequence, .basic, .undeveloped, .house):not([class*="status-"]) .id { top: 4px; left: 14px; }
-    .node-box:is(.basic, .undeveloped, .house):not([class*="status-"]) .repeat { right: 14px; bottom: 4px; }
+       and the failing barriers (the intermediate events) square ones. The corners move in from the curve. */
+    .node-box:is(.consequence, .basic, .undeveloped, .house) { border-radius: 16px; }
+    .node-box:is(.consequence, .basic, .undeveloped, .house) .id { top: 4px; left: 14px; }
+    .node-box:is(.basic, .undeveloped, .house) .repeat { right: 14px; bottom: 4px; }
     .node-box.transfer .label::before { content: "→ "; }
     .node-box .corner { position: absolute; font-size: 12px; line-height: 1; color: var(--foreground-muted); display: flex; align-items: center; gap: 2px; }
     .node-box .id { top: 3px; left: 5px; font-weight: 700; }
@@ -280,11 +281,22 @@
           <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="events"><span class="chev" aria-hidden="true">▾</span>Events</button></h2></div>
           <div id="events" class="view-body">
             <table class="events-table" id="events-table" tabindex="0" role="grid" aria-label="Events. Arrow keys move between the cells, Enter or F2 edits, Esc goes back to the diagram.">
-              <colgroup><col style="width:32px"><col><col style="width:76px"><col style="width:72px"><col style="width:52px"><col style="width:72px"></colgroup>
-              <thead><tr><th scope="col">Id</th><th scope="col">Text</th><th scope="col">Kind</th><th scope="col">Probability</th><th scope="col">Barrier</th><th scope="col">Status</th></tr></thead>
+              <colgroup><col style="width:40px"><col><col style="width:96px"><col style="width:88px"></colgroup>
+              <thead><tr><th scope="col">Id</th><th scope="col">Text</th><th scope="col">Kind</th><th scope="col">Probability</th></tr></thead>
               <tbody></tbody>
             </table>
             <p class="muted small events-empty" hidden>No basic, undeveloped or house events yet. Add one with I.</p>
+          </div>
+        </section>
+        <section class="panel view" data-view="barriers">
+          <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="barriers"><span class="chev" aria-hidden="true">▾</span>Barriers</button></h2></div>
+          <div id="barriers" class="view-body">
+            <table class="events-table" id="barriers-table" tabindex="0" role="grid" aria-label="Barriers: the intermediate events, which are failing barriers. Arrow keys move between the cells, Enter or F2 edits, Esc goes back to the diagram.">
+              <colgroup><col style="width:40px"><col><col style="width:80px"><col style="width:60px"><col style="width:84px"></colgroup>
+              <thead><tr><th scope="col">Id</th><th scope="col">Text</th><th scope="col">Side</th><th scope="col">Barrier</th><th scope="col">Status</th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <p class="muted small barriers-empty" hidden>No barriers yet. A failing barrier is an intermediate event; add one with G.</p>
           </div>
         </section>
         <section class="panel view" data-view="results">
@@ -310,7 +322,7 @@
       <dt>Ctrl/⌘+Z</dt><dd>Undo; Ctrl/⌘+Shift+Z or Ctrl+Y redoes</dd>
       <dt>Ctrl/⌘+O, Ctrl/⌘+S</dt><dd>Open…, Save</dd>
     </dl>
-    <h3>Events table</h3>
+    <h3>Events and Barriers tables</h3>
     <dl>
       <dt>← ↑ → ↓</dt><dd>Move between the cells; ↑/↓ selects the event of the row</dd>
       <dt>Enter / F2 / typing</dt><dd>Edit the cell. Enter saves, Tab saves and moves on, Esc cancels</dd>
@@ -318,12 +330,12 @@
     </dl>
     <h3>Symbols (IEC 61025)</h3>
     <dl>
-      <dt>Rectangle</dt><dd>Intermediate event, with a gate on the input side</dd>
+      <dt>Rectangle</dt><dd>Intermediate event: a failing barrier, with a gate on the input side over the ways it fails</dd><dt>Rounded box</dt><dd>A cause (a leaf) or a consequence, as in a bowtie</dd>
       <dt>Circle</dt><dd>Basic event</dd>
       <dt>Diamond</dt><dd>Undeveloped event</dd>
       <dt>House</dt><dd>Normally occurring condition (on or off), a switch into a gate</dd>
       <dt>Triangle</dt><dd>Transfer: the logic of another gate event is used here</dd>
-      <dt>Chain, lower left</dt><dd>Linked to a barrier; the fill is the barrier status. Click shows the other occurrences</dd>
+      <dt>Chain, lower left</dt><dd>A failing barrier (an intermediate event) linked to the barrier library; the fill is the barrier status. Click shows the other occurrences</dd>
       <dt>Arrows, lower right</dt><dd>Repeated event and the number of occurrences</dd>
     </dl>
     <div class="confirm-actions"><button type="button" class="action-btn" data-action="closeHelp">Close</button></div>

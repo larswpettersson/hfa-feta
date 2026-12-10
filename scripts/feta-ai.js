@@ -14,14 +14,14 @@
 Method:
 1. The top event: one specific, undesired event where control is lost. Check that it is not a cause or a consequence.
 2. The cause side is a fault tree under the top event. Check every gate: AND means that all inputs are needed, OR that any one is enough. Look for missing causes, inputs on the wrong gate, and events that should be developed further (an undeveloped event may hide an important cause).
-3. The consequence side uses the same gates, mirrored: each consequence is a gate whose inputs are the top event and further events. A barrier is not a node of its own: it enters as the event "Barrier X fails" under an AND gate.
+3. The consequence side uses the same gates, mirrored: each consequence is a gate whose inputs are the top event and further events. A barrier is never a leaf: a failing barrier is an intermediate event "Barrier X fails" whose inputs are the ways it fails, and it is linked to the barrier library there (barrier: {ref, status}). On the cause side it is a preventive barrier under an AND with the cause it should stop; between the top event and a consequence it is a reactive barrier. The leaves (basic, undeveloped and house events) are causes.
 4. Repeated events are one event with one id. Point out where the same failure is written as different events (it would be counted as independent), and where one event is used for two different failures.
 5. House events are conditions that are on or off; check that they are conditions, not failures.
 6. The model is a net, not a chain of events: do not impose an order that the gates do not state. For the systemic view of how control and feedback fail, refer to STPA instead.
 
 Rules:
 - Reference events by their ids (TE, G1, C2, E5). Label anything new as "proposed".
-- Phrase barrier events as "Barrier X fails" (in the language of the analysis, for example "Barriären X fallerar" in Swedish).
+- Phrase barrier events (intermediate events) as "Barrier X fails" (in the language of the analysis, for example "Barriären X fallerar" in Swedish).
 - Never invent probabilities. Propose a probability only with a stated source (for example RARA for human actions, RSSB T270, a data handbook or operating experience) and mark it as an assumption to be checked; otherwise leave the event qualitative.
 - Use the minimal cut sets and probabilities in the context as they are; they are computed by the tool.
 - Prefer Markdown tables, for example Id | Event | Kind | Barrier | Assessment.
@@ -35,17 +35,17 @@ ${editor.formatNote.map((l) => "- " + l).join("\n")}
 
 Changing the analysis: unless the user explicitly asks for the complete analysis, do NOT repeat unchanged parts. Return one \`\`\`json block that is a patch:
 {"patch": true,
- "events": {"E2": {"label": "Barrier X fails", "barrier": {"ref": "B1", "status": "partly"}}, "E9": {"kind": "basic", "label": "Pump stops"}},
- "set": [{"id": "G1", "gate": "or"}, {"id": "TE", "label": "…"}],
+ "events": {"E2": {"label": "Detector fails"}, "E9": {"kind": "basic", "label": "Pump stops"}},
+ "set": [{"id": "G1", "gate": "or", "barrier": {"ref": "B1", "status": "partly"}}, {"id": "TE", "label": "…"}],
  "add": [{"to": "G1", "input": {"ref": "E9"}}, {"to": "TE", "input": {"id": "G4", "label": "…", "gate": "and", "inputs": [{"ref": "E10"}]}}],
  "consequences": [{"id": "C3", "label": "…", "gate": "and", "inputs": [{"ref": "E2"}]}],
  "remove": ["G2", "E4"]}
-Order: "remove" first (a gate event id removes that event and everything under it; an event id removes every occurrence of it), then "events" (an existing id is merged, only the fields you give change; a new id is added), then "set" (label or gate of the top event, an intermediate event or a consequence), then "add" (an input to the top event, an intermediate event or a consequence; to repeat an existing event, add {"ref": <its id>}), then "consequences" (new consequences at the end). Give new elements ids that are not used yet.
+Order: "remove" first (a gate event id removes that event and everything under it; an event id removes every occurrence of it), then "events" (an existing id is merged, only the fields you give change; a new id is added), then "set" (label or gate of the top event, an intermediate event or a consequence; barrier only on an intermediate event, null removes it), then "add" (an input to the top event, an intermediate event or a consequence; to repeat an existing event, add {"ref": <its id>}), then "consequences" (new consequences at the end). Give new elements ids that are not used yet.
 For a complete analysis give the whole file form without "patch": {"title", "top", "consequences", "events"}.`;
 
   const QUICK_ACTIONS = [
     ["Review logic", "Review the gates and the structure: is each gate right (AND or OR), are causes missing, and is the top event a loss of control? Point out problems and propose a patch."],
-    ["Barrier events", "Check every event that stands for a barrier: is it phrased \"Barrier X fails\", is it under an AND gate, is it linked to a barrier with a plausible status? Use a table, then propose corrections as a patch."],
+    ["Barrier events", "Check every intermediate event that stands for a barrier: is it phrased \"Barrier X fails\", are its inputs the ways it fails, is it combined by AND with the cause it should stop, is it linked to a barrier with a plausible status? Point out leaves that are really barriers. Use a table, then propose corrections as a patch."],
     ["Repeated events", "Look for the same failure written as different events, and for common causes that should be one repeated event. Explain how it changes the minimal cut sets, and propose a patch."],
     ["Cut sets", "Explain the minimal cut sets of the top event in plain words: which single events or pairs lead to it, and which barriers matter most?"],
   ];
@@ -65,6 +65,7 @@ For a complete analysis give the whole file form without "patch": {"title", "top
     const s = editor.getState();
     const item = { id: sel.id, kind: sel.kind, label: sel.label };
     if (s.events[sel.id]) Object.assign(item, s.events[sel.id]);
+    if (sel.barrier) item.barrier = sel.barrier;
     return { label: `${sel.id} ${sel.label}`.trim(), items: [item] };
   }
 
@@ -104,7 +105,7 @@ For a complete analysis give the whole file form without "patch": {"title", "top
         if (!ev || typeof ev !== "object") continue;
         if (s.events[id]) { Object.assign(s.events[id], ev); stats.changed++; }
         else { s.events[id] = { kind: "basic", ...ev }; stats.added++; }
-        if (ev.barrier === null) delete s.events[id].barrier;
+        if (ev.barrier === null) delete s.events[id].barrier; // a barrier link on a leaf is refused by the check (decision 6)
       }
     }
     for (const x of list(patch.set)) {
@@ -112,6 +113,7 @@ For a complete analysis give the whole file form without "patch": {"title", "top
       if (!g) throw new Error(`set: ${x?.id} is not the top event, an intermediate event or a consequence.`);
       if (x.label != null) g.label = String(x.label);
       if (x.gate != null) g.gate = String(x.gate).toLowerCase();
+      if (x.barrier === null) delete g.barrier; else if (x.barrier) g.barrier = x.barrier;
       stats.changed++;
     }
     for (const x of list(patch.add)) {

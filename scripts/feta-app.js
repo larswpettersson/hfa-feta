@@ -9,7 +9,7 @@
   "use strict";
 
   const FORMAT = "hfa-feta";
-  const VERSION = 1;
+  const VERSION = 2;
   const MAX_LABEL = 200;
   const HISTORY_STEPS = 100;
   const MAX_REPEATED_EXACT = 16; // exact probability enumerates 2^n states of the repeated events
@@ -23,14 +23,14 @@
 
   /** Design principle 4.15: the file describes its own format. Save writes it first in every file. */
   const formatNote = [
-    "hfa-feta analysis file, format version 1 (Fault and Event Tree Analysis, cause-consequence diagram).",
+    "hfa-feta analysis file, format version 2 (Fault and Event Tree Analysis, cause-consequence diagram).",
     "`top` is the top event: {id, label, gate, inputs}. `consequences` is a list of {id, label, gate, inputs}; the top event is always an input of every consequence (mirrored logic).",
-    "An input is one of: {ref: <event id>} for a basic, undeveloped or house event in `events`; {id, label, gate, inputs} for an intermediate event with its gate; {transfer: <id of an intermediate event>} to reuse that event's logic.",
+    "An input is one of: {ref: <event id>} for a basic, undeveloped or house event in `events`; {id, label, gate, inputs, barrier?} for an intermediate event with its gate; {transfer: <id of an intermediate event>} to reuse that event's logic.",
     "gate is \"and\" or \"or\". K-out-of-N gates are not used.",
-    "`events` maps an event id to {kind, label, p?, state?, barrier?}. kind is \"basic\", \"undeveloped\" or \"house\". A house event has state true (occurs) or false.",
+    "`events` maps an event id to {kind, label, p?, state?}; these leaves are the causes. kind is \"basic\", \"undeveloped\" or \"house\". A house event has state true (occurs) or false.",
     "The same event id may be referenced several times (a repeated event); it is one event, and calculations treat it as such.",
     "p is an optional probability between 0 and 1. Without p on every basic and undeveloped event the analysis is qualitative.",
-    "barrier links an event to a barrier in the shared library: {ref, status}; status is \"implemented\", \"partly\", \"not-implemented\" or \"unknown\". Phrase such events as \"Barrier X fails\".",
+    "A barrier cannot be a leaf: a failing barrier is an intermediate event whose inputs are the ways it fails (a preventive barrier on the cause side, a reactive one between the top event and a consequence). barrier links it to a barrier in the shared library: {ref, status}; status is \"implemented\", \"partly\", \"not-implemented\" or \"unknown\". Phrase it \"Barrier X fails\". Version 1 had barrier on events; it is dropped when such a file is opened.",
     "Ids: TE for the top event, G<n> for intermediate events, C<n> for consequences, E<n> for events. Every id is unique.",
     "Every label is at most " + MAX_LABEL + " characters.",
   ];
@@ -38,25 +38,27 @@
   // ---------------------------------------------------------------- model
 
   function example() {
+    // Causes are leaves; failing barriers are gate events (decision 6): G1 preventive, G2 reactive. E5 is a common cause (repeated).
     return {
       format: FORMAT, version: VERSION, title: "Example",
       top: {
-        id: "TE", label: "Top event", gate: "or",
+        id: "TE", label: "Top event", gate: "and",
         inputs: [
-          { id: "G1", label: "Cause path A", gate: "and", inputs: [{ ref: "E1" }, { ref: "E2" }, { ref: "E3" }] },
-          { ref: "E4" },
+          { ref: "E1" },
+          { ref: "E3" },
+          { id: "G1", label: "Barrier X fails", gate: "or", barrier: { ref: "B1", status: "partly" }, inputs: [{ ref: "E2" }, { ref: "E5" }] },
         ],
       },
       consequences: [
-        { id: "C1", label: "Consequence 1", gate: "and", inputs: [{ ref: "E5" }] },
-        { id: "C2", label: "Consequence 2", gate: "and", inputs: [{ ref: "E5" }, { ref: "E2" }] },
+        { id: "C1", label: "Consequence 1", gate: "and", inputs: [{ id: "G2", label: "Barrier Y fails", gate: "or", barrier: { ref: "B2", status: "implemented" }, inputs: [{ ref: "E5" }, { ref: "E4" }] }] },
+        { id: "C2", label: "Consequence 2", gate: "and", inputs: [] },
       ],
       events: {
         E1: { kind: "basic", label: "Initiating failure", p: 0.01 },
-        E2: { kind: "basic", label: "Barrier X fails", p: 0.1, barrier: { ref: "B1", status: "partly" } },
+        E2: { kind: "basic", label: "Detector fails", p: 0.1 },
         E3: { kind: "house", label: "Condition present", state: true },
-        E4: { kind: "undeveloped", label: "Other cause", p: 0.001 },
-        E5: { kind: "basic", label: "Barrier Y fails", p: 0.05, barrier: { ref: "B2", status: "implemented" } },
+        E4: { kind: "undeveloped", label: "Valve sticks", p: 0.001 },
+        E5: { kind: "basic", label: "Power loss", p: 0.05 },
       },
     };
   }
@@ -125,6 +127,7 @@
     const ids = new Set();
     const gateIds = new Set();
     const transfers = [];
+    const leafLinks = [];
     const long = (where, s) => { if (typeof s === "string" && s.length > MAX_LABEL) warnings.push(`${where}: the label is ${s.length} characters; the limit is ${MAX_LABEL}.`); };
     const visit = (n, where) => {
       if (isRef(n)) { if (!obj.events[n.ref]) errors.push(`${where}: the event ${n.ref} is not in events.`); return; }
@@ -135,6 +138,11 @@
       if (!GATES.includes(n.gate)) errors.push(`${n.id || where}: gate must be "and" or "or".`);
       if (typeof n.label !== "string") errors.push(`${n.id || where}: label must be text.`);
       long(n.id || where, n.label);
+      if (n.barrier !== undefined) {
+        if (n === obj.top || obj.consequences.includes(n)) errors.push(`${n.id || where}: the top event and the consequences cannot be barriers.`);
+        else if (!n.barrier || typeof n.barrier.ref !== "string" || !n.barrier.ref) errors.push(`${n.id || where}: barrier needs a ref.`);
+        else if (!STATUSES.includes(n.barrier.status)) errors.push(`${n.id || where}: barrier status must be one of ${STATUSES.join(", ")}.`);
+      }
       n.inputs.forEach((ch, i) => visit(ch, `${n.id || where}, input ${i + 1}`));
     };
     visit(obj.top, "top");
@@ -150,11 +158,13 @@
       if (ev.p !== undefined && ev.p !== null && !(typeof ev.p === "number" && ev.p >= 0 && ev.p <= 1)) errors.push(`${id}: p must be a number between 0 and 1.`);
       if (ev.kind === "house" && typeof ev.state !== "boolean") errors.push(`${id}: a house event needs state true or false.`);
       if (ev.barrier !== undefined) {
-        if (!ev.barrier || typeof ev.barrier.ref !== "string" || !ev.barrier.ref) errors.push(`${id}: barrier needs a ref.`);
-        else if (!STATUSES.includes(ev.barrier.status)) errors.push(`${id}: barrier status must be one of ${STATUSES.join(", ")}.`);
+        // Decision 6: a barrier cannot be a leaf. Version 1 allowed it; such links are dropped when the file is opened.
+        if ((obj.version ?? 1) >= 2) errors.push(`${id}: a barrier cannot be a leaf; link the intermediate event for the barrier instead.`);
+        else leafLinks.push(id);
       }
     }
     if (!errors.length) { try { expressions(obj); } catch (e) { errors.push(e.message); } }
+    if (leafLinks.length) warnings.push(`Format version 1: the barrier links on ${leafLinks.join(", ")} were removed, since a barrier cannot be a leaf. Link the intermediate event for each barrier instead.`);
     return { errors, warnings };
   }
 
@@ -170,6 +180,7 @@
     delete m.$comment;
     m.format = FORMAT; m.version = VERSION;
     if (typeof m.title !== "string") m.title = "";
+    for (const ev of Object.values(m.events || {})) delete ev.barrier; // version 1 links on leaves (decision 6)
     return m;
   }
 
@@ -450,9 +461,10 @@
       const ev = isRef(node) ? model.events[node.ref] : null;
       const id = isRef(node) ? node.ref : isTransfer(node) ? node.transfer : node.id;
       const cls = ["node-box", n.key === "t" ? "top" : /^c\d+$/.test(n.key) ? "consequence" : isTransfer(node) ? "transfer" : isGateNode(node) ? "intermediate" : ev.kind];
-      if (ev?.barrier) cls.push("status-" + ev.barrier.status);
+      const bar = isGateNode(node) ? node.barrier : null; // decision 6: only a gate event can be a (failing) barrier
+      if (bar) cls.push("barrier", "status-" + bar.status);
       const corners = [`<span class="corner id">${esc(id)}</span>`];
-      if (ev?.barrier) corners.push(`<span class="corner link" data-link="${esc(ev.barrier.ref)}" title="Linked to barrier ${esc(ev.barrier.ref)} (${STATUS_TEXT[ev.barrier.status]}). Click shows the occurrences.">${ICON_LINK}${STATUS_LETTER[ev.barrier.status]}</span>`);
+      if (bar) corners.push(`<span class="corner link" data-link="${esc(bar.ref)}" title="Linked to barrier ${esc(bar.ref)} (${STATUS_TEXT[bar.status]}). Click shows the occurrences.">${ICON_LINK}${STATUS_LETTER[bar.status]}</span>`);
       if (isRef(node) && occ[node.ref] > 1) corners.push(`<span class="corner repeat" title="Repeated event: ${occ[node.ref]} occurrences">${ICON_REPEAT}${occ[node.ref]}</span>`);
       const sel = n.key === selectedKey ? " is-selected" : "";
       const ind = n.key === indicatedKey ? " is-indicated" : "";
@@ -495,173 +507,207 @@
     t.addEventListener("change", () => commit((m) => { m.title = t.value; }, "Title changed"));
   }
 
-  /* ---- The Events table (decision 16, design principle 5.9): one row per event in `events`. The selection is shared
-     with the diagram; the table is one Tab stop with an active cell; Enter/F2 or typing edits it. */
-  const COLS = ["id", "label", "kind", "p", "barrier", "status"];
-  const table = $("#events-table");
-  const tbody = table.querySelector("tbody");
-  let active = { ref: null, col: 1 };
-  let cellEdit = null;
+  /* ---- The tables (design principle 5.9): Events (decision 16), one row per cause in `events`, and Barriers (decision 6),
+     one row per intermediate event, which is a failing barrier. The selection is shared with the diagram; each table is
+     one Tab stop with an active cell; Enter/F2 or typing edits it. */
   /** The key of the first occurrence of an event in the diagram (in drawing order). */
   const firstKey = (ref) => lastLayout?.nodes.find((n) => isRef(n.node) && n.node.ref === ref)?.key || null;
-  const selectedRef = () => { const h = selectedKey && findKey(model, selectedKey); return h && isRef(h.node) ? h.node.ref : null; };
-  const eventIds = () => Object.keys(model.events).sort((x, y) => x.localeCompare(y, undefined, { numeric: true }));
+  const byNumber = (x, y) => x.localeCompare(y, undefined, { numeric: true });
+  const EMPTY = '<span class="empty">–</span>';
+  const statusSelect = (value) => ({ type: "select", value, options: STATUSES.map((k) => [k, STATUS_TEXT[k]]) });
 
-  function cellText(id, col) {
-    const ev = model.events[id];
-    switch (col) {
-      case "id": return esc(id);
-      case "label": return esc(ev.label) || '<span class="empty">–</span>';
-      case "kind": return ev.kind;
-      case "p": return ev.kind === "house" ? (ev.state ? "yes (on)" : "no (off)") : typeof ev.p === "number" ? String(ev.p) : '<span class="empty">–</span>';
-      case "barrier": return ev.barrier ? esc(ev.barrier.ref) : '<span class="empty">–</span>';
-      case "status": return ev.barrier ? STATUS_TEXT[ev.barrier.status] : '<span class="empty">–</span>';
+  function makeTable(spec) {
+    const table = $(spec.table), tbody = table.querySelector("tbody"), empty = $(spec.empty);
+    const COLS = spec.cols.map((c) => c.name);
+    const t = { active: { id: null, col: 1 }, edit: null };
+    const selectedId = () => spec.selectedId();
+    const ids = () => spec.rows();
+
+    t.render = () => {
+      if (t.edit) return; // the table is redrawn when the edit is saved
+      const all = ids();
+      if (!all.includes(t.active.id)) t.active.id = selectedId() || all[0] || null;
+      const sel = selectedId();
+      tbody.innerHTML = all.map((id) => `<tr data-ref="${esc(id)}" aria-selected="${id === sel}"${id === sel ? ' class="is-selected"' : ""}>`
+        + spec.cols.map((c) => { const title = c.title?.(id) || ""; return `<td data-col="${c.name}"${c.num?.(id) ? ' class="num"' : ""} title="${esc(title)}">${c.text(id)}</td>`; }).join("")
+        + "</tr>").join("");
+      table.hidden = !all.length;
+      empty.hidden = !!all.length;
+      markActive();
+    };
+    function markActive() {
+      tbody.querySelectorAll(".is-active").forEach((td) => td.classList.remove("is-active"));
+      const td = tbody.querySelector(`tr[data-ref="${t.active.id}"] td[data-col="${COLS[t.active.col]}"]`);
+      if (td) { td.classList.add("is-active"); if (document.activeElement === table) td.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }
     }
-  }
-  function renderProps() {
-    if (cellEdit) return; // the table is redrawn when the edit is saved
-    const ids = eventIds();
-    if (!ids.includes(active.ref)) active.ref = selectedRef() || ids[0] || null;
-    const sel = selectedRef();
-    tbody.innerHTML = ids.map((id) => {
-      const ev = model.events[id];
-      return `<tr data-ref="${esc(id)}" aria-selected="${id === sel}"${id === sel ? ' class="is-selected"' : ""}>`
-        + COLS.map((c, i) => `<td data-col="${c}"${c === "p" && ev.kind !== "house" ? ' class="num"' : ""}${id === active.ref && i === active.col ? ' aria-current="true"' : ""} title="${c === "label" ? esc(ev.label) : c === "status" && ev.barrier ? STATUS_TEXT[ev.barrier.status] : ""}">${cellText(id, c)}</td>`).join("")
-        + "</tr>";
-    }).join("");
-    table.hidden = !ids.length;
-    $(".events-empty").hidden = !!ids.length;
-    markActive();
-  }
-  function markActive() {
-    tbody.querySelectorAll(".is-active").forEach((td) => td.classList.remove("is-active"));
-    const td = tbody.querySelector(`tr[data-ref="${active.ref}"] td[data-col="${COLS[active.col]}"]`);
-    if (td) { td.classList.add("is-active"); if (document.activeElement === table) td.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }
-  }
-  /** Shows the diagram's selection in the table without redrawing it. */
-  function syncTable() {
-    const sel = selectedRef();
-    tbody.querySelectorAll("tr").forEach((tr) => {
-      const on = tr.dataset.ref === sel;
-      tr.classList.toggle("is-selected", on);
-      tr.setAttribute("aria-selected", String(on));
-      if (on) tr.scrollIntoView?.({ block: "nearest" });
-    });
-    if (sel) { active.ref = sel; markActive(); }
-  }
-  function selectRow(ref) {
-    active.ref = ref;
-    const key = firstKey(ref);
-    if (key) select(key); else markActive();
-  }
-  function editable(id, col) {
-    const ev = model.events[id];
-    return col !== "id" && (col !== "status" || !!ev.barrier);
-  }
-  function startCellEdit(initial) {
-    const id = active.ref, col = COLS[active.col];
-    if (!id || !model.events[id]) return;
-    if (!editable(id, col)) return status(col === "id" ? "The id cannot be changed." : "Link the event to a barrier first.");
-    const ev = model.events[id];
-    const td = tbody.querySelector(`tr[data-ref="${id}"] td[data-col="${col}"]`);
-    let el;
-    const options = (pairs, value) => pairs.map(([v, t]) => `<option value="${v}"${v === value ? " selected" : ""}>${t}</option>`).join("");
-    if (col === "kind") { el = document.createElement("select"); el.innerHTML = options(KINDS.map((k) => [k, k]), ev.kind); }
-    else if (col === "status") { el = document.createElement("select"); el.innerHTML = options(STATUSES.map((k) => [k, STATUS_TEXT[k]]), ev.barrier.status); }
-    else if (col === "p" && ev.kind === "house") { el = document.createElement("select"); el.innerHTML = options([["true", "yes (on)"], ["false", "no (off)"]], String(!!ev.state)); }
-    else {
-      el = document.createElement("input");
-      el.type = "text";
-      if (col === "label") el.maxLength = MAX_LABEL;
-      if (col === "p") { el.inputMode = "decimal"; el.placeholder = "e.g. 1e-3"; }
-      if (col === "barrier") el.placeholder = "Id in the barrier library";
-      el.value = initial ?? (col === "label" ? ev.label : col === "p" ? (ev.p ?? "") : (ev.barrier?.ref || ""));
+    /** Shows the diagram's selection in the table without redrawing it. */
+    t.sync = () => {
+      const sel = selectedId();
+      tbody.querySelectorAll("tr").forEach((tr) => {
+        const on = tr.dataset.ref === sel;
+        tr.classList.toggle("is-selected", on);
+        tr.setAttribute("aria-selected", String(on));
+        if (on) tr.scrollIntoView?.({ block: "nearest" });
+      });
+      if (sel) { t.active.id = sel; markActive(); }
+    };
+    function selectRow(id) {
+      t.active.id = id;
+      const key = spec.keyOf(id);
+      if (key) select(key); else markActive();
     }
-    el.setAttribute("aria-label", `${td.closest("table").querySelectorAll("th")[active.col].textContent} of ${id}`);
-    td.classList.add("is-editing");
-    td.replaceChildren(el);
-    cellEdit = { id, col, el };
-    el.focus();
-    if (el.select && initial === undefined) el.select();
-    el.addEventListener("keydown", (e) => {
-      e.stopPropagation();
-      if (e.key === "Enter") { e.preventDefault(); endCellEdit(true); }
-      else if (e.key === "Escape") { e.preventDefault(); endCellEdit(false); }
-      else if (e.key === "Tab") {
-        e.preventDefault();
-        if (endCellEdit(true) !== false) moveCell(e.shiftKey ? -1 : 1, 0, true);
+    function startEdit(initial) {
+      const id = t.active.id, col = COLS[t.active.col];
+      if (!id) return;
+      const ed = spec.editor(id, col);
+      if (typeof ed === "string") return status(ed);
+      const td = tbody.querySelector(`tr[data-ref="${id}"] td[data-col="${col}"]`);
+      let el;
+      if (ed.type === "select") {
+        el = document.createElement("select");
+        el.innerHTML = ed.options.map(([v, x]) => `<option value="${v}"${v === ed.value ? " selected" : ""}>${x}</option>`).join("");
+      } else {
+        el = document.createElement("input");
+        el.type = "text";
+        Object.assign(el, ed.props || {});
+        el.value = initial ?? ed.value;
       }
+      el.setAttribute("aria-label", `${table.querySelectorAll("th")[t.active.col].textContent} of ${id}`);
+      td.classList.add("is-editing");
+      td.replaceChildren(el);
+      t.edit = { id, col, el };
+      el.focus();
+      if (el.select && initial === undefined) el.select();
+      el.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") { e.preventDefault(); endEdit(true); }
+        else if (e.key === "Escape") { e.preventDefault(); endEdit(false); }
+        else if (e.key === "Tab") { e.preventDefault(); if (endEdit(true) !== false) moveCell(e.shiftKey ? -1 : 1, 0, true); }
+      });
+      el.addEventListener("blur", () => { if (t.edit?.el === el) endEdit(true, false); });
+    }
+    /** Saves (or cancels) the cell being edited; false if the value was not valid. */
+    function endEdit(save, refocus = true) {
+      if (!t.edit) return;
+      const { id, col, el } = t.edit;
+      t.edit = null;
+      const ok = save ? spec.save(id, col, el.value) !== false : true;
+      t.render();
+      if (refocus) table.focus({ preventScroll: true });
+      return ok;
+    }
+    t.endEdit = endEdit;
+    /** Moves the active cell; ↑/↓ to another row selects that event (5.9). With wrap, ←/→ go on to the next row. */
+    function moveCell(dx, dy, wrap) {
+      const all = ids();
+      let r = Math.max(0, all.indexOf(t.active.id)), c = t.active.col + dx;
+      if (wrap && c >= COLS.length) { c = 1; r++; }
+      if (wrap && c < 1) { c = COLS.length - 1; r--; }
+      r = Math.min(all.length - 1, Math.max(0, r + dy));
+      c = Math.min(COLS.length - 1, Math.max(0, c));
+      t.active.col = c;
+      if (all[r] !== t.active.id || all[r] !== selectedId()) selectRow(all[r]); else markActive();
+    }
+    table.addEventListener("mousedown", (e) => {
+      const td = e.target.closest("td");
+      if (!td || td.classList.contains("is-editing")) return;
+      tables.forEach((x) => x.edit && x.endEdit(true, false));
+      t.active.col = COLS.indexOf(td.dataset.col);
+      selectRow(td.parentElement.dataset.ref);
+      e.preventDefault();
+      table.focus({ preventScroll: true });
     });
-    el.addEventListener("blur", () => { if (cellEdit?.el === el) endCellEdit(true, false); });
+    table.addEventListener("focus", () => { if (!t.active.id) t.render(); markActive(); });
+    table.addEventListener("keydown", (e) => {
+      if (e.target !== table) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+      let handled = true;
+      if (arrows[e.key] && !mod && !e.altKey) moveCell(...arrows[e.key]);
+      else if (e.key === "Enter" || e.key === "F2") startEdit();
+      else if (e.key === "Escape") {
+        // 5.9: Esc with no edit goes back to the diagram, with the indication on the selected event.
+        canvas.focus({ preventScroll: true });
+        if (selectedKey) { indicate(null); indicate(selectedKey); }
+      } else if (e.key.length === 1 && !mod && !e.altKey && spec.typing(t.active.id, COLS[t.active.col])) startEdit(e.key);
+      else if (e.key === "Delete" || e.key === "Backspace") { /* Delete belongs to the diagram, not to a cell */ }
+      else handled = false;
+      if (handled) { e.preventDefault(); e.stopPropagation(); }
+    });
+    return t;
   }
-  /** Saves (or cancels) the cell being edited; false if the value was not valid. */
-  function endCellEdit(save, refocus = true) {
-    if (!cellEdit) return;
-    const { id, col, el } = cellEdit;
-    cellEdit = null;
-    const v = el.value;
-    let ok = true;
-    if (save) ok = saveCell(id, col, v);
-    renderProps();
-    if (refocus) table.focus({ preventScroll: true });
-    return ok;
-  }
-  function saveCell(id, col, v) {
-    const evOf = (m) => m.events[id];
-    if (col === "label") {
-      const key = firstKey(id);
-      if (key) setLabel(key, v); else commit((m) => { evOf(m).label = v.trim(); }, "Text changed");
-    } else if (col === "kind") commit((m) => { const ev = evOf(m); ev.kind = v; if (ev.kind === "house") { ev.state = true; delete ev.p; } else delete ev.state; }, "Kind changed");
-    else if (col === "p" && model.events[id].kind === "house") commit((m) => { evOf(m).state = v === "true"; }, "Condition changed");
-    else if (col === "p") {
-      const t = v.trim().replace(",", ".");
-      if (t === "") { commit((m) => { delete evOf(m).p; }, "Probability removed"); return true; }
-      const p = Number(t);
-      if (!(p >= 0 && p <= 1)) { status("The probability must be a number between 0 and 1.", "warning"); return false; }
-      commit((m) => { evOf(m).p = p; }, "Probability changed");
-    } else if (col === "barrier") {
-      const ref = v.trim();
-      commit((m) => { const ev = evOf(m); if (!ref) delete ev.barrier; else ev.barrier = { ref, status: ev.barrier?.status || "unknown" }; }, ref ? "Linked to barrier " + ref : "Barrier link removed");
-    } else if (col === "status") commit((m) => { evOf(m).barrier.status = v; }, "Status changed");
-    return true;
-  }
-  /** Moves the active cell; ↑/↓ to another row selects that event (5.9). With wrap, ←/→ go on to the next row. */
-  function moveCell(dx, dy, wrap) {
-    const ids = eventIds();
-    let r = Math.max(0, ids.indexOf(active.ref)), c = active.col + dx;
-    if (wrap && c >= COLS.length) { c = 1; r++; }
-    if (wrap && c < 1) { c = COLS.length - 1; r--; }
-    r = Math.min(ids.length - 1, Math.max(0, r + dy));
-    c = Math.min(COLS.length - 1, Math.max(0, c));
-    active.col = c;
-    if (ids[r] !== active.ref || ids[r] !== selectedRef()) selectRow(ids[r]); else markActive();
-  }
-  table.addEventListener("mousedown", (e) => {
-    const td = e.target.closest("td");
-    if (!td || td.classList.contains("is-editing")) return;
-    if (cellEdit) endCellEdit(true, false);
-    active.col = COLS.indexOf(td.dataset.col);
-    selectRow(td.parentElement.dataset.ref);
-    e.preventDefault();
-    table.focus({ preventScroll: true });
+
+  const selectedHit = () => selectedKey && findKey(model, selectedKey);
+  const barrierKey = (id) => lastLayout?.nodes.find((n) => isGateNode(n.node) && n.node.id === id && n.key !== "t" && !/^c\d+$/.test(n.key))?.key || null;
+  const gateById = (m, id) => intermediates(m).find((g) => g.id === id);
+
+  const eventsTable = makeTable({
+    table: "#events-table", empty: ".events-empty",
+    rows: () => Object.keys(model.events).sort(byNumber),
+    selectedId: () => { const h = selectedHit(); return h && isRef(h.node) ? h.node.ref : null; },
+    keyOf: firstKey,
+    cols: [
+      { name: "id", text: (id) => esc(id) },
+      { name: "label", text: (id) => esc(model.events[id].label) || EMPTY, title: (id) => model.events[id].label },
+      { name: "kind", text: (id) => model.events[id].kind },
+      { name: "p", num: (id) => model.events[id].kind !== "house", text: (id) => { const ev = model.events[id]; return ev.kind === "house" ? (ev.state ? "yes (on)" : "no (off)") : typeof ev.p === "number" ? String(ev.p) : EMPTY; } },
+    ],
+    typing: (id, col) => col === "label" || (col === "p" && model.events[id]?.kind !== "house"),
+    editor(id, col) {
+      const ev = model.events[id];
+      if (col === "id") return "The id cannot be changed.";
+      if (col === "kind") return { type: "select", value: ev.kind, options: KINDS.map((k) => [k, k]) };
+      if (col === "p" && ev.kind === "house") return { type: "select", value: String(!!ev.state), options: [["true", "yes (on)"], ["false", "no (off)"]] };
+      if (col === "p") return { type: "text", value: ev.p ?? "", props: { inputMode: "decimal", placeholder: "e.g. 1e-3" } };
+      return { type: "text", value: ev.label, props: { maxLength: MAX_LABEL } };
+    },
+    save(id, col, v) {
+      const evOf = (m) => m.events[id];
+      if (col === "label") { const key = firstKey(id); if (key) setLabel(key, v); else commit((m) => { evOf(m).label = v.trim(); }, "Text changed"); }
+      else if (col === "kind") commit((m) => { const ev = evOf(m); ev.kind = v; if (ev.kind === "house") { ev.state = true; delete ev.p; } else delete ev.state; }, "Kind changed");
+      else if (col === "p" && model.events[id].kind === "house") commit((m) => { evOf(m).state = v === "true"; }, "Condition changed");
+      else if (col === "p") {
+        const t = v.trim().replace(",", ".");
+        if (t === "") return commit((m) => { delete evOf(m).p; }, "Probability removed"), true;
+        const p = Number(t);
+        if (!(p >= 0 && p <= 1)) { status("The probability must be a number between 0 and 1.", "warning"); return false; }
+        commit((m) => { evOf(m).p = p; }, "Probability changed");
+      }
+    },
   });
-  table.addEventListener("focus", () => { if (!active.ref) renderProps(); markActive(); });
-  table.addEventListener("keydown", (e) => {
-    if (e.target !== table) return;
-    const mod = e.ctrlKey || e.metaKey;
-    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
-    let handled = true;
-    if (arrows[e.key] && !mod && !e.altKey) moveCell(...arrows[e.key]);
-    else if (e.key === "Enter" || e.key === "F2") startCellEdit();
-    else if (e.key === "Escape") {
-      // 5.9: Esc with no edit goes back to the diagram, with the indication on the selected event.
-      canvas.focus({ preventScroll: true });
-      if (selectedKey) { indicate(null); indicate(selectedKey); }
-    } else if (e.key.length === 1 && !mod && !e.altKey && ["label", "p", "barrier"].includes(COLS[active.col]) && !(COLS[active.col] === "p" && model.events[active.ref]?.kind === "house")) startCellEdit(e.key);
-    else if (e.key === "Delete" || e.key === "Backspace") { /* Delete belongs to the diagram, not to a cell */ }
-    else handled = false;
-    if (handled) { e.preventDefault(); e.stopPropagation(); }
+
+  const barriersTable = makeTable({
+    table: "#barriers-table", empty: ".barriers-empty",
+    rows: () => intermediates(model).map((g) => g.id).sort(byNumber),
+    selectedId: () => { const h = selectedHit(); return h && isGateNode(h.node) && selectedKey !== "t" && !/^c\d+$/.test(selectedKey) ? h.node.id : null; },
+    keyOf: barrierKey,
+    cols: [
+      { name: "id", text: (id) => esc(id) },
+      { name: "label", text: (id) => esc(gateById(model, id).label) || EMPTY, title: (id) => gateById(model, id).label },
+      { name: "side", text: (id) => (barrierKey(id)?.startsWith("t") ? "preventive" : "reactive") },
+      { name: "barrier", text: (id) => (gateById(model, id).barrier ? esc(gateById(model, id).barrier.ref) : EMPTY) },
+      { name: "status", text: (id) => { const b = gateById(model, id).barrier; return b ? STATUS_TEXT[b.status] : EMPTY; }, title: (id) => { const b = gateById(model, id).barrier; return b ? STATUS_TEXT[b.status] : ""; } },
+    ],
+    typing: (id, col) => col === "label" || col === "barrier",
+    editor(id, col) {
+      const g = gateById(model, id);
+      if (col === "id") return "The id cannot be changed.";
+      if (col === "side") return "The side follows from where the barrier is in the diagram.";
+      if (col === "status") return g.barrier ? statusSelect(g.barrier.status) : "Link the barrier to the barrier library first.";
+      if (col === "barrier") return { type: "text", value: g.barrier?.ref || "", props: { placeholder: "Id in the barrier library" } };
+      return { type: "text", value: g.label, props: { maxLength: MAX_LABEL } };
+    },
+    save(id, col, v) {
+      if (col === "label") { const key = barrierKey(id); if (key) setLabel(key, v); }
+      else if (col === "barrier") {
+        const ref = v.trim();
+        commit((m) => { const g = gateById(m, id); if (!ref) delete g.barrier; else g.barrier = { ref, status: g.barrier?.status || "unknown" }; }, ref ? "Linked to barrier " + ref : "Barrier link removed");
+      } else if (col === "status") commit((m) => { gateById(m, id).barrier.status = v; }, "Status changed");
+    },
   });
+  const tables = [eventsTable, barriersTable];
+  function renderProps() { tables.forEach((t) => t.render()); }
+  function syncTable() { tables.forEach((t) => t.sync()); }
 
   /** Add existing input… (right click a gate event): an existing event (a repeated event) or a transfer to a gate event. */
   function addExistingInput(key, x, y) {
@@ -670,7 +716,7 @@
     const pop = document.createElement("div");
     pop.className = "popover";
     pop.setAttribute("role", "menu");
-    const events = eventIds().map((id) => `<button type="button" role="menuitem" data-add="ref:${esc(id)}">${esc(id)} ${esc(model.events[id].label)}</button>`);
+    const events = Object.keys(model.events).sort(byNumber).map((id) => `<button type="button" role="menuitem" data-add="ref:${esc(id)}">${esc(id)} ${esc(model.events[id].label)}</button>`);
     const gates = intermediates(model).filter((g) => g !== node).map((g) => `<button type="button" role="menuitem" data-add="transfer:${esc(g.id)}">Transfer to ${esc(g.id)} ${esc(g.label)}</button>`);
     pop.innerHTML = `<h3>Add an existing event or a transfer to ${esc(node.id)}</h3>` + events.concat(gates).join("");
     pop.addEventListener("click", (e) => {
@@ -967,7 +1013,7 @@
   function closeMenus() { document.querySelectorAll(".popover, .context-menu").forEach((e) => e.remove()); }
 
   function linkOccurrences(ref) {
-    return lastLayout.nodes.filter((n) => isRef(n.node) && model.events[n.node.ref]?.barrier?.ref === ref);
+    return lastLayout.nodes.filter((n) => isGateNode(n.node) && n.node.barrier?.ref === ref);
   }
   function showLinks(ref, fromKey, x, y) {
     closeMenus();
@@ -978,7 +1024,7 @@
     pop.className = "popover";
     pop.setAttribute("role", "menu");
     pop.innerHTML = `<h3>Barrier ${esc(ref)}: ${occ.length} ${occ.length === 1 ? "occurrence" : "occurrences"} here</h3>`
-      + occ.map((n) => `<button type="button" role="menuitem" data-go="${n.key}">${esc(n.node.ref)} ${esc(nodeLabel(model, n.node))}${n.key === fromKey ? " (this)" : ""}</button>`).join("")
+      + occ.map((n) => `<button type="button" role="menuitem" data-go="${n.key}">${esc(n.node.id)} ${esc(nodeLabel(model, n.node))}${n.key === fromKey ? " (this)" : ""}</button>`).join("")
       + `<p class="muted small" style="margin:6px 8px 2px">The link points to the barrier in the shared library, not to a diagram.</p>`;
     placeMenu(pop, x, y);
   }
@@ -992,12 +1038,12 @@
   function contextMenu(key, x, y) {
     closeMenus();
     const hit = findKey(model, key);
-    const ev = isRef(hit.node) ? model.events[hit.node.ref] : null;
+    const bar = isGateNode(hit.node) ? hit.node.barrier : null;
     const menu = document.createElement("div");
     menu.className = "context-menu";
     menu.setAttribute("role", "menu");
     const items = [];
-    if (ev?.barrier) items.push(["Show links", () => showLinks(ev.barrier.ref, key, x, y)]);
+    if (bar) items.push(["Show links", () => showLinks(bar.ref, key, x, y)]);
     if (isGateNode(hit.node)) items.push(["Add input", () => actions.addInput()], ["Add existing input…", () => addExistingInput(key, x, y)], ["Switch AND/OR", () => actions.toggleGate()]);
     if (key !== "t") items.push(["Delete", () => actions.deleteSelected()]);
     menu.innerHTML = items.map(([t], i) => `<button type="button" role="menuitem" data-item="${i}">${t}</button>`).join("");
@@ -1106,7 +1152,7 @@
       const hit = selectedKey && findKey(model, selectedKey);
       if (!hit) return null;
       const n = hit.node;
-      return { key: selectedKey, id: isRef(n) ? n.ref : isTransfer(n) ? n.transfer : n.id, kind: isRef(n) ? model.events[n.ref].kind : isTransfer(n) ? "transfer" : selectedKey === "t" ? "top" : /^c\d+$/.test(selectedKey) ? "consequence" : "intermediate", label: nodeLabel(model, n) };
+      return { key: selectedKey, id: isRef(n) ? n.ref : isTransfer(n) ? n.transfer : n.id, kind: isRef(n) ? model.events[n.ref].kind : isTransfer(n) ? "transfer" : selectedKey === "t" ? "top" : /^c\d+$/.test(selectedKey) ? "consequence" : n.barrier ? "barrier" : "intermediate", label: nodeLabel(model, n), ...(n.barrier ? { barrier: n.barrier } : {}) };
     },
     evaluate: () => {
       const ex = expressions(model);
