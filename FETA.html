@@ -296,8 +296,8 @@
           <div class="panel-head"><h2><button type="button" class="view-toggle" data-action="toggleView" aria-expanded="true" aria-controls="events"><span class="chev" aria-hidden="true">▾</span>Events</button></h2></div>
           <div id="events" class="view-body">
             <table class="events-table" id="events-table" tabindex="0" role="grid" aria-label="Events. Arrow keys move between the cells, Enter or F2 edits, Esc goes back to the diagram.">
-              <colgroup><col style="width:40px"><col><col style="width:96px"><col style="width:88px"></colgroup>
-              <thead><tr><th scope="col">Id</th><th scope="col">Text</th><th scope="col">Kind</th><th scope="col">Probability</th></tr></thead>
+              <colgroup><col style="width:40px"><col><col style="width:92px"><col style="width:80px"><col style="width:84px"></colgroup>
+              <thead><tr><th scope="col">Id</th><th scope="col">Text</th><th scope="col">Kind</th><th scope="col">Probability</th><th scope="col">Barrier</th></tr></thead>
               <tbody></tbody>
             </table>
             <p class="muted small events-empty" hidden>No basic, undeveloped or house events yet. Select an event and add a cause with C.</p>
@@ -348,6 +348,7 @@
     <dl>
       <dt>← ↑ → ↓</dt><dd>Move between the cells; ↑/↓ selects the event of the row</dd>
       <dt>Enter / F2 / typing</dt><dd>Edit the cell. Enter saves, Tab saves and moves on, Esc cancels</dd>
+      <dt>Barrier column (Events)</dt><dd>Enter, choose a status with the arrows, Enter: the cause becomes a barrier that is not developed yet. "no" makes it a cause again</dd>
       <dt>Esc</dt><dd>Back to the diagram</dd>
     </dl>
     <h3>Symbols (IEC 61025)</h3>
