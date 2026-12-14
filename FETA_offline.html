@@ -1236,6 +1236,13 @@
 
   Provider settings (keys, models, endpoint) are shared by the HFA tools under "hfa-ai:providers", because the tools are
   served from one origin. On first use the keys saved by the STPA workbench ("hfa-stpa:settings") are picked up.
+
+  URL and key in the link (as in fragebatteri-rag): the provider can be set up from the address the tool is opened with,
+    Tool.html#url=https://<litellm-host>/v1&nyckel=<key>        → the local provider (OpenAI-compatible, e.g. LiteLLM)
+    Tool.html#provider=claude&nyckel=<key>                      → the key of another provider (claude, gemini, hf, local)
+  ("key" works as well as "nyckel", and ?… as well as #…, but # is never sent to the web server.) The values are saved like
+  values typed in Settings… and removed from the address bar at once. A new URL must be approved in a dialog, since the key
+  and the analysis are sent there.
 */
 (function () {
   "use strict";
@@ -2246,8 +2253,45 @@
       download(`${cfg.exportName || cfg.id + "-analysis"}.md`, md, "text/markdown");
     });
 
+    /* ── URL and key in the link ── */
+    /** Reads url, nyckel (or key) and provider from the address (# before ?) and removes them from the address bar. */
+    function takeLinkParams() {
+      const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+      const query = new URLSearchParams(location.search);
+      const pick = (k) => hash.get(k) ?? query.get(k) ?? "";
+      const link = { url: pick("url").trim(), key: (pick("nyckel") || pick("key")).trim(), provider: pick("provider").trim().toLowerCase() };
+      if (!link.url && !link.key && !link.provider) return null;
+      ["url", "nyckel", "key", "provider"].forEach((k) => { hash.delete(k); query.delete(k); });
+      const q = query.toString(), h = hash.toString();
+      try { window.history.replaceState(window.history.state, "", location.pathname + (q ? "?" + q : "") + (h ? "#" + h : "")); } catch { /* not allowed here */ }
+      return link;
+    }
+    /** Saves the link's provider settings. A url is the local provider's endpoint; a key goes to the provider the link
+        names, else to the local provider when there is a url, else to the active provider. Returns a status message. */
+    function applyLinkParams(link) {
+      const p = link.provider || (link.url ? "local" : settings.provider);
+      if (![...f.provider.options].some((o) => o.value === p)) return `The link names an unknown provider "${link.provider}". Nothing was saved.`;
+      if (link.url && p !== "local") return "A URL in the link is only used by the local provider. Nothing was saved.";
+      if (link.url && link.url !== settings.local_endpoint) {
+        let parsed = null;
+        try { parsed = new URL(link.url); } catch { /* invalid */ }
+        if (!parsed || !/^https?:$/.test(parsed.protocol)) return "The URL in the link is not valid. Nothing was saved.";
+        if (!window.confirm(`The link wants to save this address for the local model:\n\n${parsed.origin}${parsed.pathname}\n\n`
+          + "Your key and the analysis will be sent there. Approve only if you recognise the address.")) return "The URL and key in the link were not saved.";
+        f.local_endpoint.value = link.url;
+      }
+      if (link.key) f[p + "_key"].value = link.key;
+      f.provider.value = p;
+      saveSettings();
+      const saved = [link.url && "URL", link.key && "key"].filter(Boolean).join(" and ");
+      return `${providerName()}${saved ? `: ${saved} from the link saved` : " chosen from the link"}`
+        + (link.key && !settings.remember_keys ? " (the key is kept for this visit only)." : ".");
+    }
+
     /* ── Boot ── */
     loadSettings();
+    const link = takeLinkParams();
+    if (link) setStatus(applyLinkParams(link));
     renderQuick();
     if (cfg.welcome) { addMessage("assistant", cfg.welcome); $.log.lastElementChild?.classList.add("welcome"); }
     applyState();
