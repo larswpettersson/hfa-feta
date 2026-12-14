@@ -35,12 +35,10 @@
   Provider settings (keys, models, endpoint) are shared by the HFA tools under "hfa-ai:providers", because the tools are
   served from one origin. On first use the keys saved by the STPA workbench ("hfa-stpa:settings") are picked up.
 
-  URL and key in the link (as in fragebatteri-rag): the provider can be set up from the address the tool is opened with,
-    Tool.html#url=https://<litellm-host>/v1&nyckel=<key>        → the local provider (OpenAI-compatible, e.g. LiteLLM)
-    Tool.html#provider=claude&nyckel=<key>                      → the key of another provider (claude, gemini, hf, local)
-  ("key" works as well as "nyckel", and ?… as well as #…, but # is never sent to the web server.) The values are saved like
-  values typed in Settings… and removed from the address bar at once. A new URL must be approved in a dialog, since the key
-  and the analysis are sent there.
+  URL and key in the link: the local provider (OpenAI-compatible, e.g. LiteLLM) can be set up from the address the tool is
+  opened with, Tool.html?url=https://<litellm-host>/v1&nyckel=<key> (also "+nyckel=", and #… as well as ?…). The values are
+  saved like values typed in Settings… and removed from the address bar at once. A new URL must be approved in a dialog,
+  since the key and the analysis are sent there. The panel itself does not change.
 */
 (function () {
   "use strict";
@@ -1052,24 +1050,23 @@
     });
 
     /* ── URL and key in the link ── */
-    /** Reads url, nyckel (or key) and provider from the address (# before ?) and removes them from the address bar. */
+    /** Reads url and nyckel from the address (?… or #…) and removes them from the address bar. "?url=…+nyckel=…" works too:
+        the + is read as a space, so a url that ends in " nyckel=…" is split there. */
     function takeLinkParams() {
       const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
       const query = new URLSearchParams(location.search);
       const pick = (k) => hash.get(k) ?? query.get(k) ?? "";
-      const link = { url: pick("url").trim(), key: (pick("nyckel") || pick("key")).trim(), provider: pick("provider").trim().toLowerCase() };
-      if (!link.url && !link.key && !link.provider) return null;
-      ["url", "nyckel", "key", "provider"].forEach((k) => { hash.delete(k); query.delete(k); });
+      let url = pick("url").trim(), key = pick("nyckel").trim();
+      const joined = url.match(/^(\S*)\s+nyckel=(\S*)$/);
+      if (joined) { url = joined[1]; key = key || joined[2]; }
+      if (!url && !key) return null;
+      ["url", "nyckel"].forEach((k) => { hash.delete(k); query.delete(k); });
       const q = query.toString(), h = hash.toString();
       try { window.history.replaceState(window.history.state, "", location.pathname + (q ? "?" + q : "") + (h ? "#" + h : "")); } catch { /* not allowed here */ }
-      return link;
+      return { url, key };
     }
-    /** Saves the link's provider settings. A url is the local provider's endpoint; a key goes to the provider the link
-        names, else to the local provider when there is a url, else to the active provider. Returns a status message. */
+    /** Saves the link's URL and key for the local provider and makes it the active one. Returns a status message. */
     function applyLinkParams(link) {
-      const p = link.provider || (link.url ? "local" : settings.provider);
-      if (![...f.provider.options].some((o) => o.value === p)) return `The link names an unknown provider "${link.provider}". Nothing was saved.`;
-      if (link.url && p !== "local") return "A URL in the link is only used by the local provider. Nothing was saved.";
       if (link.url && link.url !== settings.local_endpoint) {
         let parsed = null;
         try { parsed = new URL(link.url); } catch { /* invalid */ }
@@ -1078,12 +1075,11 @@
           + "Your key and the analysis will be sent there. Approve only if you recognise the address.")) return "The URL and key in the link were not saved.";
         f.local_endpoint.value = link.url;
       }
-      if (link.key) f[p + "_key"].value = link.key;
-      f.provider.value = p;
+      if (link.key) f.local_key.value = link.key;
+      f.provider.value = "local";
       saveSettings();
       const saved = [link.url && "URL", link.key && "key"].filter(Boolean).join(" and ");
-      return `${providerName()}${saved ? `: ${saved} from the link saved` : " chosen from the link"}`
-        + (link.key && !settings.remember_keys ? " (the key is kept for this visit only)." : ".");
+      return `${saved} from the link saved` + (link.key && !settings.remember_keys ? " (the key is kept for this visit only)." : ".");
     }
 
     /* ── Boot ── */
