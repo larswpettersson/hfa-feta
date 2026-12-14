@@ -1236,6 +1236,11 @@
 
   Provider settings (keys, models, endpoint) are shared by the HFA tools under "hfa-ai:providers", because the tools are
   served from one origin. On first use the keys saved by the STPA workbench ("hfa-stpa:settings") are picked up.
+
+  URL and key in the link: the local provider (OpenAI-compatible, e.g. LiteLLM) can be set up from the address the tool is
+  opened with, Tool.html?url=https://<litellm-host>/v1&nyckel=<key> (also "+nyckel=", and #… as well as ?…). The values are
+  saved like values typed in Settings… and removed from the address bar at once. A new URL must be approved in a dialog,
+  since the key and the analysis are sent there. The panel itself does not change.
 */
 (function () {
   "use strict";
@@ -2246,8 +2251,43 @@
       download(`${cfg.exportName || cfg.id + "-analysis"}.md`, md, "text/markdown");
     });
 
+    /* ── URL and key in the link ── */
+    /** Reads url and nyckel from the address (?… or #…) and removes them from the address bar. "?url=…+nyckel=…" works too:
+        the + is read as a space, so a url that ends in " nyckel=…" is split there. */
+    function takeLinkParams() {
+      const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+      const query = new URLSearchParams(location.search);
+      const pick = (k) => hash.get(k) ?? query.get(k) ?? "";
+      let url = pick("url").trim(), key = pick("nyckel").trim();
+      const joined = url.match(/^(\S*)\s+nyckel=(\S*)$/);
+      if (joined) { url = joined[1]; key = key || joined[2]; }
+      if (!url && !key) return null;
+      ["url", "nyckel"].forEach((k) => { hash.delete(k); query.delete(k); });
+      const q = query.toString(), h = hash.toString();
+      try { window.history.replaceState(window.history.state, "", location.pathname + (q ? "?" + q : "") + (h ? "#" + h : "")); } catch { /* not allowed here */ }
+      return { url, key };
+    }
+    /** Saves the link's URL and key for the local provider and makes it the active one. Returns a status message. */
+    function applyLinkParams(link) {
+      if (link.url && link.url !== settings.local_endpoint) {
+        let parsed = null;
+        try { parsed = new URL(link.url); } catch { /* invalid */ }
+        if (!parsed || !/^https?:$/.test(parsed.protocol)) return "The URL in the link is not valid. Nothing was saved.";
+        if (!window.confirm(`The link wants to save this address for the local model:\n\n${parsed.origin}${parsed.pathname}\n\n`
+          + "Your key and the analysis will be sent there. Approve only if you recognise the address.")) return "The URL and key in the link were not saved.";
+        f.local_endpoint.value = link.url;
+      }
+      if (link.key) f.local_key.value = link.key;
+      f.provider.value = "local";
+      saveSettings();
+      const saved = [link.url && "URL", link.key && "key"].filter(Boolean).join(" and ");
+      return `${saved} from the link saved` + (link.key && !settings.remember_keys ? " (the key is kept for this visit only)." : ".");
+    }
+
     /* ── Boot ── */
     loadSettings();
+    const link = takeLinkParams();
+    if (link) setStatus(applyLinkParams(link));
     renderQuick();
     if (cfg.welcome) { addMessage("assistant", cfg.welcome); $.log.lastElementChild?.classList.add("welcome"); }
     applyState();
