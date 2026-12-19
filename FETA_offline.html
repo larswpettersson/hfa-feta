@@ -2165,19 +2165,47 @@
       .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
       .replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, "$1<em>$2</em>");
   }
+  /* JSON from a model, read leniently. Small local models (e.g. Gemma) often write JSON with comments, a trailing comma,
+     typographic quotes or a word before the object. JSON.parse is tried first; only if it fails is the text repaired:
+     outside strings, comments and trailing commas are removed, and “ ” become ". Then the outermost {…} is tried. */
+  function parseLooseJson(text) {
+    try { return JSON.parse(text); } catch { /* repair below */ }
+    const t = String(text).replace(/^\uFEFF/, "").replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"');
+    let out = "", inStr = false;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (inStr) {
+        out += ch;
+        if (ch === "\\") out += t[++i] ?? "";
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; out += ch; continue; }
+      if (ch === "/" && t[i + 1] === "/") { while (i < t.length && t[i] !== "\n") i++; out += "\n"; continue; }
+      if (ch === "/" && t[i + 1] === "*") { i += 2; while (i < t.length && !(t[i] === "*" && t[i + 1] === "/")) i++; i++; continue; }
+      if (ch === "}" || ch === "]") out = out.replace(/,\s*$/, "");
+      out += ch;
+    }
+    try { return JSON.parse(out); } catch { /* try the outermost object */ }
+    const a = out.indexOf("{"), b = out.lastIndexOf("}");
+    if (a < 0 || b <= a) throw new SyntaxError("No JSON object found.");
+    return JSON.parse(out.slice(a, b + 1));
+  }
+
   function renderMarkdown(md) {
     const out = []; const lines = md.replace(/\r\n/g, "\n").split("\n");
     let i = 0, list = null;
     const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
     while (i < lines.length) {
       const line = lines[i];
-      const fence = /^```(\w*)\s*$/.exec(line);
+      // A fence may be indented and its language in any case (small models write "  ```JSON").
+      const fence = /^\s*```\s*([\w-]*)\s*$/.exec(line);
       if (fence) {
         closeList();
         const buf = []; i++;
-        while (i < lines.length && !/^```\s*$/.test(lines[i])) buf.push(lines[i++]);
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) buf.push(lines[i++]);
         i++;
-        out.push(`<pre data-lang="${esc(fence[1])}"><code>${esc(buf.join("\n"))}</code></pre>`);
+        out.push(`<pre data-lang="${esc(fence[1].toLowerCase())}"><code>${esc(buf.join("\n"))}</code></pre>`);
         continue;
       }
       if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
@@ -2829,8 +2857,11 @@
 
     /** A ```json block the host can apply becomes a card: actions on top, the JSON folded below. */
     function attachJsonActions(body) {
-      body.querySelectorAll('pre[data-lang="json"]').forEach((pre) => {
-        let obj; try { obj = JSON.parse(pre.textContent); } catch { return; }
+      // A block marked json (jsonc, json5), or an unmarked block that holds an object.
+      body.querySelectorAll("pre[data-lang]").forEach((pre) => {
+        const lang = pre.dataset.lang;
+        if (!/^json\w*$/.test(lang) && !(lang === "" && pre.textContent.trim().startsWith("{"))) return;
+        let obj; try { obj = parseLooseJson(pre.textContent); } catch { return; }
         if (!obj || typeof obj !== "object") return;
         let info; try { info = cfg.inspect(obj); } catch { info = null; }
         if (!info) return;
@@ -2947,7 +2978,7 @@
     return { open: () => setOpen(true), close: () => setOpen(false), send, clear: clearConversation, get settings() { return settings; } };
   }
 
-  window.HFAAssist = { mount, renderMarkdown, CLAUDE_MODELS };
+  window.HFAAssist = { mount, renderMarkdown, parseLooseJson, CLAUDE_MODELS };
 })();
 
 </script>
