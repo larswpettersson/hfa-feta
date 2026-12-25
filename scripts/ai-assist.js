@@ -316,29 +316,43 @@
   }
   /* JSON from a model, read leniently. Small local models (e.g. Gemma) often write JSON with comments, a trailing comma,
      typographic quotes or a word before the object. JSON.parse is tried first; only if it fails is the text repaired:
-     outside strings, comments and trailing commas are removed, and “ ” become ". Then the outermost {…} is tried. */
-  function parseLooseJson(text) {
-    try { return JSON.parse(text); } catch { /* repair below */ }
-    const t = String(text).replace(/^\uFEFF/, "").replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"');
-    let out = "", inStr = false;
+     outside strings, comments and trailing commas are removed, and “ ” that delimit a string become ". Inside a
+     "-delimited string they are text and stay. Only if that cannot be read is every “ ” replaced, for a string that opens
+     with one kind of quote and closes with the other. Then the outermost {…} is tried. */
+  const TYPOGRAPHIC_QUOTE = /[\u201C\u201D\u201E\u201F\u2033]/;
+  function repairJson(t) {
+    let out = "", inStr = null; // null, "straight" or "typographic": the kind of quote that opened the string
     for (let i = 0; i < t.length; i++) {
       const ch = t[i];
       if (inStr) {
+        if (ch === "\\") { out += ch + (t[++i] ?? ""); continue; }
+        if (ch === '"' || (inStr === "typographic" && TYPOGRAPHIC_QUOTE.test(ch))) { out += '"'; inStr = null; continue; }
         out += ch;
-        if (ch === "\\") out += t[++i] ?? "";
-        else if (ch === '"') inStr = false;
         continue;
       }
-      if (ch === '"') { inStr = true; out += ch; continue; }
+      if (ch === '"') { inStr = "straight"; out += ch; continue; }
+      if (TYPOGRAPHIC_QUOTE.test(ch)) { inStr = "typographic"; out += '"'; continue; }
       if (ch === "/" && t[i + 1] === "/") { while (i < t.length && t[i] !== "\n") i++; out += "\n"; continue; }
       if (ch === "/" && t[i + 1] === "*") { i += 2; while (i < t.length && !(t[i] === "*" && t[i + 1] === "/")) i++; i++; continue; }
       if (ch === "}" || ch === "]") out = out.replace(/,\s*$/, "");
       out += ch;
     }
-    try { return JSON.parse(out); } catch { /* try the outermost object */ }
-    const a = out.indexOf("{"), b = out.lastIndexOf("}");
-    if (a < 0 || b <= a) throw new SyntaxError("No JSON object found.");
-    return JSON.parse(out.slice(a, b + 1));
+    return out;
+  }
+  function parseLooseJson(text) {
+    try { return JSON.parse(text); } catch { /* repair below */ }
+    const t = String(text).replace(/^\uFEFF/, "");
+    const repaired = [repairJson(t), repairJson(t.replace(new RegExp(TYPOGRAPHIC_QUOTE, "g"), '"'))];
+    for (const out of repaired) {
+      try { return JSON.parse(out); } catch { /* try the next */ }
+    }
+    let error = new SyntaxError("No JSON object found.");
+    for (const out of repaired) {
+      const a = out.indexOf("{"), b = out.lastIndexOf("}");
+      if (a < 0 || b <= a) continue;
+      try { return JSON.parse(out.slice(a, b + 1)); } catch (e) { error = e; }
+    }
+    throw error;
   }
 
   function renderMarkdown(md) {
