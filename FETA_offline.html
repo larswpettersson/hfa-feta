@@ -1890,6 +1890,11 @@
   opened with, Tool.html?url=https://<litellm-host>/v1&nyckel=<key> (also "+nyckel=", and #… as well as ?…). The values are
   saved like values typed in Settings… and removed from the address bar at once. A new URL must be approved in a dialog,
   since the key and the analysis are sent there. The panel itself does not change.
+
+  Test model (Settings…): "Refresh model list" only shows that the key and the address work. "Test model" sends a short
+  question to the chosen model, so a model whose server is down is found before the first analysis. HTTP errors are
+  shown as a short sentence (e.g. "The model X is not answering (HTTP 503). Choose another model or try later.") with the
+  provider's own message as plain text after it; HTML error pages from gateways are reduced to their title.
 */
 (function () {
   "use strict";
@@ -1948,10 +1953,11 @@
   const CLAUDE_HEADERS = (key) => ({ "x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" });
 
   let settings = {};
+  const TEST_TIMEOUT_S = 60;
 
   /** Read an Anthropic SSE stream into { content, stop_reason, stop_details, usage }. onText(chars) reports progress. */
-  async function readClaudeStream(res, onText) {
-    if (!res.ok) return readJson(res); // throws with the API's error message
+  async function readClaudeStream(res, onText, model) {
+    if (!res.ok) return readJson(res, model); // throws with the API's error message
     const reader = res.body.getReader(), dec = new TextDecoder();
     const blocks = [], at = new Map(), usage = {};
     let buf = "", chars = 0, stop_reason = null, stop_details = null;
@@ -1983,15 +1989,50 @@
     return { content: blocks, stop_reason, stop_details, usage };
   }
 
-  async function readJson(res) {
+  /** model names the model asked for, so an error can say which one did not answer. */
+  async function readJson(res, model) {
     const raw = await res.text();
     let data; try { data = JSON.parse(raw); } catch { data = null; }
-    if (!res.ok) {
-      const msg = data?.error?.message || data?.error || raw.slice(0, 500) || res.statusText;
-      throw new Error(`HTTP ${res.status}: ${typeof msg === "string" ? msg : JSON.stringify(msg)}`);
-    }
-    if (data === null) throw new Error("Response was not JSON: " + raw.slice(0, 300));
+    if (!res.ok) throw httpError(res.status, raw, data, model, res.statusText);
+    if (data === null) throw new Error("Response was not JSON: " + errorDetail(raw, null));
     return data;
+  }
+
+  /** The error body as one line of plain text: the API's message, or the title of an HTML page (a gateway or proxy error
+      page, also when a gateway such as LiteLLM wraps that page in its own message). At most 300 characters. */
+  function errorDetail(raw, data) {
+    const m = data?.error?.message ?? data?.error ?? data?.detail ?? data?.message;
+    let s = m == null ? raw || "" : typeof m === "string" ? m : JSON.stringify(m);
+    const html = s.search(/<(!doctype|html|head|body|title|h1|div|p)\b/i);
+    if (html >= 0) {
+      const page = s.slice(html), before = s.slice(0, html);
+      const title = page.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || page.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]
+        || page.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ");
+      s = before + " " + title.replace(/<[^>]*>/g, " ");
+    }
+    s = s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&amp;/g, "&")
+      .replace(/\s+/g, " ").trim();
+    return s.length > 300 ? s.slice(0, 299) + "…" : s;
+  }
+
+  /** An Error with a short explanation of the HTTP status first, then the provider's own words as plain text. */
+  function httpError(status, raw, data, model, statusText) {
+    const detail = errorDetail(raw, data) || statusText || "";
+    model = model || detail.match(/Model Group=([^\s,]+)/i)?.[1] || ""; // LiteLLM names the model group it tried
+    const it = model ? `The model ${model}` : "The model";
+    const head = {
+      401: "The key was not accepted (HTTP 401). Check the API key in Settings.",
+      403: `Access denied (HTTP 403). The key may not be allowed to use ${model || "this model"}.`,
+      404: `Not found (HTTP 404). Check the endpoint${model ? ` and the model ${model}` : ""} in Settings.`,
+      408: `${it} did not answer in time (HTTP 408). Try again, or choose another model.`,
+      429: "Too many requests, or the quota is used up (HTTP 429). Wait a moment and try again.",
+      502: `${it} is not answering (HTTP 502). Choose another model or try later.`,
+      503: `${it} is not answering (HTTP 503). Choose another model or try later.`,
+      504: `${it} did not answer in time (HTTP 504). Choose another model or try later.`,
+    }[status] || (status >= 500 ? `The provider reported an error (HTTP ${status}). Try again, or choose another model.` : null);
+    const err = new Error(head ? head + (detail ? "\nDetails: " + detail : "") : `HTTP ${status}: ${detail}`);
+    err.status = status;
+    return err;
   }
 
   /** A bare OpenAI-compatible base URL (…/v1) gets /chat/completions appended; full chat endpoints and Ollama's
@@ -2056,7 +2097,8 @@
   const openAiMessage = (m) => !m.image ? { role: m.role, content: m.content }
     : { role: m.role, content: [{ type: "text", text: m.content }, { type: "image_url", image_url: { url: `data:${m.image.mime};base64,${m.image.data}` } }] };
 
-  async function callLLM({ provider, systemPrompt, messages, signal, onProgress }) {
+  /** maxTokens caps the answer (the connection test asks for a few tokens); unset, each provider's usual limit applies. */
+  async function callLLM({ provider, systemPrompt, messages, signal, onProgress, maxTokens }) {
     const cfg = settings;
 
     if (provider === "claude") {
@@ -2067,7 +2109,7 @@
       const want = clamp(cfg.claude_max_tokens, 1024, 128000, DEFAULTS.claude_max_tokens);
       const body = {
         model,
-        max_tokens: Math.min(want, info?.maxOut ?? want),
+        max_tokens: maxTokens || Math.min(want, info?.maxOut ?? want),
         stream: true, // long answers (a whole revised analysis) outlast a non-streaming request
         cache_control: { type: "ephemeral" }, // the system prompt + analysis repeat on every question
         system: systemPrompt,
@@ -2082,7 +2124,7 @@
         headers["anthropic-beta"] = "server-side-fallback-2026-07-01";
         body.fallbacks = "default";
       }
-      const data = await readClaudeStream(await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: JSON.stringify(body), signal }), onProgress);
+      const data = await readClaudeStream(await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: JSON.stringify(body), signal }), onProgress, model);
       // Thinking blocks may precede the answer, so join every text block instead of reading content[0].
       const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n\n");
       if (data.stop_reason === "refusal") {
@@ -2096,16 +2138,17 @@
 
     if (provider === "gemini") {
       if (!cfg.gemini_key) throw new Error("Add a Gemini API key in Settings.");
-      const model = encodeURIComponent(cfg.gemini_model || DEFAULTS.gemini_model);
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+      const model = cfg.gemini_model || DEFAULTS.gemini_model;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
       const body = {
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: messages.map((m) => ({ role: m.role === "assistant" ? "model" : "user",
           parts: [...(m.image ? [{ inlineData: { mimeType: m.image.mime, data: m.image.data } }] : []), { text: m.content }] })),
+        ...(maxTokens ? { generationConfig: { maxOutputTokens: maxTokens } } : {}),
       };
       const data = await readJson(await fetch(url, {
         method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": cfg.gemini_key }, body: JSON.stringify(body), signal,
-      }));
+      }), model);
       const cand = data.candidates?.[0];
       const text = (cand?.content?.parts || []).map((p) => p.text || "").join("");
       if (!text && (data.promptFeedback?.blockReason || cand?.finishReason)) return { text: `_No answer (${data.promptFeedback?.blockReason || cand.finishReason})._`, raw: data };
@@ -2114,13 +2157,14 @@
 
     if (provider === "hf") {
       if (!cfg.hf_key) throw new Error("Add a Hugging Face access token in Settings.");
+      const model = cfg.hf_model || DEFAULTS.hf_model;
       const res = await fetch(HF_ROUTER + "/chat/completions", {
         method: "POST", signal,
         headers: { "content-type": "application/json", authorization: "Bearer " + cfg.hf_key },
-        body: JSON.stringify({ model: cfg.hf_model || DEFAULTS.hf_model, messages: [{ role: "system", content: systemPrompt }, ...messages.map(openAiMessage)] }),
+        body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, ...messages.map(openAiMessage)], ...(maxTokens ? { max_tokens: maxTokens } : {}) }),
       });
       if (res.status === 402) throw new Error("HTTP 402: the monthly Inference Providers credits of this Hugging Face account are used up (huggingface.co/settings/billing).");
-      const data = await readJson(res);
+      const data = await readJson(res, model);
       const choice = data.choices?.[0];
       const text = choice?.message?.content ?? JSON.stringify(data);
       if (choice?.finish_reason === "length") return { text: text + "\n\n_…output truncated by the provider. Narrow the scope or ask for a patch._", raw: data, usage: hfUsage(data) };
@@ -2132,21 +2176,21 @@
       const model = cfg.local_model || DEFAULTS.local_model;
       const headers = { "content-type": "application/json" };
       if (cfg.local_key) headers.authorization = "Bearer " + cfg.local_key;
-      const post = (body) => fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body), signal }).then(readJson);
+      const post = (body) => fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body), signal }).then((r) => readJson(r, model));
 
       if (/\/api\/generate\/?$/.test(endpoint)) { // Ollama native, single prompt
         const prompt = messages.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n\n") + "\n\nAssistant:";
         const images = messages.filter((m) => m.image).map((m) => m.image.data);
-        const data = await post({ model, system: systemPrompt, prompt, stream: false, ...(images.length ? { images } : {}) });
+        const data = await post({ model, system: systemPrompt, prompt, stream: false, ...(images.length ? { images } : {}), ...(maxTokens ? { options: { num_predict: maxTokens } } : {}) });
         return { text: data.response ?? JSON.stringify(data), raw: data };
       }
       const chat = [{ role: "system", content: systemPrompt }, ...messages.map(openAiMessage)];
       if (/\/api\/chat\/?$/.test(endpoint)) { // Ollama native chat
         const native = [{ role: "system", content: systemPrompt }, ...messages.map((m) => ({ role: m.role, content: m.content, ...(m.image ? { images: [m.image.data] } : {}) }))];
-        const data = await post({ model, messages: native, stream: false });
+        const data = await post({ model, messages: native, stream: false, ...(maxTokens ? { options: { num_predict: maxTokens } } : {}) });
         return { text: data.message?.content ?? JSON.stringify(data), raw: data };
       }
-      const data = await post({ model, messages: chat }); // OpenAI-compatible
+      const data = await post({ model, messages: chat, ...(maxTokens ? { max_tokens: maxTokens } : {}) }); // OpenAI-compatible
       return { text: data.choices?.[0]?.message?.content ?? JSON.stringify(data), raw: data };
     }
 
@@ -2337,6 +2381,9 @@
   .ai-settings label.inline { display: flex; gap: 6px; align-items: center; }
   .ai-settings textarea { min-height: 180px; width: 100%; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; }
   .ai-settings .hint { font-size: 12px; color: var(--color-foreground-muted); margin: 4px 0; }
+  .ai-settings .ai-test { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ai-settings .ai-test.ok { color: var(--color-foreground); }
+  .ai-settings .ai-test.bad { color: var(--color-foreground); background: color-mix(in srgb, #c70039 14%, var(--color-background-elevated)); padding: 6px 8px; border-radius: 4px; }
   .ai-settings .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
   /* Panel Toggle: 36 × 28 with an icon of a window with a panel on the right. It has only hover and pressed (pressed lasts while the
      mouse button is down) and no status. It is the last item in the panel header while the panel is open, and floats at the same
@@ -2488,6 +2535,8 @@
     HF_MODELS.forEach((x) => hfList.appendChild(new Option(x, x)));
     $.modelsState = el("span", { className: "ai-pill" });
     $.refreshModels = btn("Refresh model list");
+    $.testModel = btn("Test model");
+    $.testState = el("p", { className: "hint ai-test", role: "status" });
     $.forgetKeys = btn("Forget stored keys");
     $.resetPrompt = btn("Reset to default");
     $.closeSettings = btn("Close");
@@ -2495,7 +2544,7 @@
     $.dialog = el("dialog", { className: "ai-settings", ariaLabel: "AI settings" },
       el("h2", {}, "AI settings", $.closeSettings),
       field("Provider", f.provider),
-      el("div", { className: "row" }, $.refreshModels, $.modelsState),
+      el("div", { className: "row" }, $.refreshModels, $.testModel, $.modelsState), $.testState,
       el("p", { className: "hint", textContent: "Only the active provider is called. Provider settings are shared by the HFA tools (STPA, HTA, Bowtie) in this browser." }),
       fs("claude", "Anthropic Claude", field("API key", f.claude_key), field("Model", f.claude_model), claudeList,
         field("Max output tokens", f.claude_max_tokens), field("Effort", f.claude_effort),
@@ -2584,6 +2633,28 @@
       updateBadge();
     }
 
+    /** The model list only shows that the key and address work. The test sends a short question to the chosen model,
+        so a model whose server is down (HTTP 503 from a gateway such as LiteLLM) shows up here and not in the first analysis. */
+    let testSeq = 0;
+    async function testModel() {
+      saveSettings();
+      const model = providerLabel(), seq = ++testSeq, ctl = new AbortController(), t0 = performance.now();
+      const timer = setTimeout(() => ctl.abort(), TEST_TIMEOUT_S * 1000);
+      $.testState.classList.remove("ok", "bad");
+      $.testState.textContent = `Sending a short test question to ${model}…`;
+      try {
+        await callLLM({ provider: settings.provider, systemPrompt: "This is a connection test.", signal: ctl.signal, maxTokens: 16,
+          messages: [{ role: "user", content: "Reply with OK." }] });
+        if (seq !== testSeq) return;
+        $.testState.textContent = `${model} answers (${((performance.now() - t0) / 1000).toFixed(1)} s).`;
+        $.testState.classList.add("ok");
+      } catch (e) {
+        if (seq !== testSeq) return;
+        $.testState.textContent = e.name === "AbortError" ? `${model} did not answer within ${TEST_TIMEOUT_S} s. Choose another model or try later.` : explainError(e);
+        $.testState.classList.add("bad");
+      } finally { clearTimeout(timer); }
+    }
+
     /** Fill the model picker for the current provider: the provider's own list when it could be fetched, else the
         built-in list. A custom id from Settings is kept as an extra entry. */
     function updateBadge() {
@@ -2623,10 +2694,15 @@
     });
     Object.values(f).forEach((input) => input.addEventListener("change", saveSettings));
     $.keep.addEventListener("change", saveSettings);
+    // A test result belongs to the provider and model it was run with.
+    const clearTest = () => { testSeq++; $.testState.textContent = ""; $.testState.classList.remove("ok", "bad"); };
+    ["provider", "claude_model", "gemini_model", "hf_model", "local_model", "local_endpoint"].forEach((k) => f[k].addEventListener("change", clearTest));
+    $.modelPick.addEventListener("change", clearTest);
     ["provider", "claude_key", "gemini_key", "hf_key", "local_endpoint", "local_key"].forEach((k) => f[k].addEventListener("change", () => {
       if (k === "provider" || k.startsWith(settings.provider + "_")) refreshModels();
     }));
     $.refreshModels.addEventListener("click", refreshModels);
+    $.testModel.addEventListener("click", testModel);
     $.forgetKeys.addEventListener("click", () => { SECRET_FIELDS.forEach((k) => { f[k].value = ""; }); saveSettings(); setStatus("Stored API keys removed."); });
     $.resetPrompt.addEventListener("click", () => { f.system_prompt.value = cfg.systemPrompt; saveSettings(); });
     $.settingsBtn.addEventListener("click", () => { $.dialog.showModal(); f.provider.focus(); });
